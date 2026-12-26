@@ -9,7 +9,7 @@ pub mod image;
 pub mod linux;
 
 use crate::error::{Error, Result};
-use crate::model::{DiskInfo, Partition, Scheme};
+use crate::model::{DiskInfo, FileSystem, Partition, Scheme};
 
 /// Fuente de discos que puede inspeccionar y modificar el shell.
 pub trait Backend {
@@ -31,6 +31,28 @@ pub trait Backend {
         &self,
         disk: &DiskInfo,
         number: u32,
+        override_protection: bool,
+    ) -> Result<()>;
+
+    /// Formatea una partición con el sistema de archivos indicado.
+    fn format_partition(
+        &self,
+        disk: &DiskInfo,
+        number: u32,
+        filesystem: FileSystem,
+        label: Option<&str>,
+        quick: bool,
+    ) -> Result<()>;
+
+    /// Marca o desmarca una partición primaria MBR como activa.
+    fn set_active(&self, disk: &DiskInfo, number: u32, active: bool) -> Result<()>;
+
+    /// Cambia el identificador de tipo de una partición.
+    fn set_partition_id(
+        &self,
+        disk: &DiskInfo,
+        number: u32,
+        id: &str,
         override_protection: bool,
     ) -> Result<()>;
 }
