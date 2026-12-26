@@ -1,4 +1,4 @@
-//! Lector de tablas GPT según la especificación UEFI (2.10).
+//! Lector y escritor de tablas GPT según la especificación UEFI (2.10).
 //!
 //! Validaciones principales:
 //! - Firma `EFI PART` y revisión 1.0.
@@ -9,14 +9,14 @@
 //!   `u64` y comprobaciones de desbordamiento para no confiar en el tamaño
 //!   que declara la propia cabecera.
 
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 
 use crc::{CRC_32_ISO_HDLC, Crc};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::model::{Partition, PartitionTable, Scheme};
-use crate::partition::{read_at, read_lba};
+use crate::partition::{read_at, read_lba, validate_sector_size, write_at};
 
 const SIGNATURE: &[u8; 8] = b"EFI PART";
 const REVISION_1_0: u32 = 0x0001_0000;
@@ -26,6 +26,22 @@ const MIN_ENTRY_SIZE: u32 = 128;
 /// real y evita que una cabecera maliciosa pida leer gigabytes.
 const MAX_ENTRIES: u32 = 4096;
 const MAX_TABLE_BYTES: u64 = 8 * 1024 * 1024;
+/// Disposición estándar que escriben DiskRust y la mayoría de herramientas:
+/// 128 entradas de 128 bytes. El lector acepta otras válidas, pero al
+/// modificar una tabla se normaliza a esta disposición.
+pub(crate) const STANDARD_ENTRY_COUNT: u32 = 128;
+const STANDARD_ENTRY_SIZE: u32 = 128;
+const STANDARD_TABLE_BYTES: usize = (STANDARD_ENTRY_COUNT * STANDARD_ENTRY_SIZE) as usize;
+
+/// Geometría calculada para una tabla GPT estándar.
+#[derive(Debug, Clone, Copy)]
+struct Geometry {
+    total_lbas: u64,
+    entry_sectors: u64,
+    first_usable_lba: u64,
+    last_usable_lba: u64,
+    backup_entries_lba: u64,
+}
 
 /// Cabecera GPT ya validada (campos necesarios para leer las entradas).
 struct Header {
@@ -90,6 +106,261 @@ pub fn read_gpt<R: Read + Seek>(
         partitions,
         notes,
     })
+}
+
+/// Calcula el rango de LBAs utilizables de una tabla GPT estándar.
+///
+/// Reserva el LBA 0 para el MBR protectivo, el LBA 1 para la cabecera
+/// primaria, las entradas primarias a continuación, las entradas de respaldo
+/// antes del último LBA y la cabecera de respaldo en el último LBA.
+pub(crate) fn standard_usable_range(total_size: u64, sector_size: u32) -> Result<(u64, u64)> {
+    let geometry = standard_geometry(total_size, sector_size)?;
+    Ok((geometry.first_usable_lba, geometry.last_usable_lba))
+}
+
+fn standard_geometry(total_size: u64, sector_size: u32) -> Result<Geometry> {
+    validate_sector_size(sector_size)?;
+    let sector = u64::from(sector_size);
+    let total_lbas = total_size / sector;
+    let entry_sectors = (STANDARD_TABLE_BYTES as u64).div_ceil(sector);
+    // Hacen falta MBR + cabecera primaria + entradas primarias + al menos un
+    // sector utilizable + entradas de respaldo + cabecera de respaldo.
+    let minimum_lbas = entry_sectors
+        .checked_mul(2)
+        .and_then(|value| value.checked_add(4))
+        .ok_or_else(|| Error::Message("GPT geometry overflows".to_string()))?;
+    if total_lbas < minimum_lbas {
+        return Err(Error::Message(
+            "disk is too small for a GPT layout".to_string(),
+        ));
+    }
+
+    let first_usable_lba = 2 + entry_sectors;
+    let backup_header_lba = total_lbas - 1;
+    let backup_entries_lba = backup_header_lba - entry_sectors;
+    let last_usable_lba = backup_entries_lba - 1;
+
+    Ok(Geometry {
+        total_lbas,
+        entry_sectors,
+        first_usable_lba,
+        last_usable_lba,
+        backup_entries_lba,
+    })
+}
+
+/// Escribe una tabla GPT completa y válida con la disposición estándar.
+///
+/// Se regeneran el MBR protectivo, ambas cabeceras (con sus CRC32) y ambas
+/// copias del arreglo de entradas. Las particiones recibidas deben caber en
+/// el rango utilizable y no solaparse; sus números indican la ranura GPT.
+pub(crate) fn write_gpt<R: Read + Write + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    sector_size: u32,
+    disk_guid: Uuid,
+    partitions: &[Partition],
+) -> Result<()> {
+    let geometry = standard_geometry(total_size, sector_size)?;
+    let entries = encode_entries(partitions, geometry, sector_size)?;
+    let entries_crc = crc32(&entries[..STANDARD_TABLE_BYTES]);
+
+    let sector = u64::from(sector_size);
+    let sector_len = sector_size as usize;
+    let backup_header_lba = geometry.total_lbas - 1;
+
+    let primary_header = build_header(
+        1,
+        backup_header_lba,
+        geometry,
+        disk_guid,
+        2,
+        entries_crc,
+        sector_len,
+    );
+    let backup_header = build_header(
+        backup_header_lba,
+        1,
+        geometry,
+        disk_guid,
+        geometry.backup_entries_lba,
+        entries_crc,
+        sector_len,
+    );
+    let protective_mbr = build_protective_mbr(geometry.total_lbas, sector_len);
+
+    // Primero los datos y luego las cabeceras: si algo falla a mitad, el CRC
+    // de la cabecera primaria no validará una tabla a medio escribir.
+    write_at(reader, 0, &protective_mbr)?;
+    write_at(reader, 2 * sector, &entries)?;
+    write_at(reader, geometry.backup_entries_lba * sector, &entries)?;
+    write_at(reader, sector, &primary_header)?;
+    write_at(reader, backup_header_lba * sector, &backup_header)?;
+    Ok(())
+}
+
+fn encode_entries(
+    partitions: &[Partition],
+    geometry: Geometry,
+    sector_size: u32,
+) -> Result<Vec<u8>> {
+    let sector = u64::from(sector_size);
+    let bytes = geometry
+        .entry_sectors
+        .checked_mul(sector)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| Error::Message("GPT entry array is too large".to_string()))?;
+    let mut entries = vec![0u8; bytes];
+    let mut seen = [false; STANDARD_ENTRY_COUNT as usize];
+    let mut ranges: Vec<(u64, u64, u32)> = Vec::with_capacity(partitions.len());
+
+    for partition in partitions {
+        let slot = partition
+            .number
+            .checked_sub(1)
+            .filter(|index| *index < STANDARD_ENTRY_COUNT)
+            .ok_or_else(|| {
+                Error::Message(format!(
+                    "GPT partition number {} is outside the standard 1..{STANDARD_ENTRY_COUNT} range",
+                    partition.number
+                ))
+            })?;
+        if seen[slot as usize] {
+            return Err(Error::Message(format!(
+                "duplicate GPT partition number {}",
+                partition.number
+            )));
+        }
+        seen[slot as usize] = true;
+
+        if partition.size_bytes == 0
+            || partition.offset_bytes % sector != 0
+            || partition.size_bytes % sector != 0
+        {
+            return Err(Error::Message(format!(
+                "GPT partition {} is not aligned to the sector size",
+                partition.number
+            )));
+        }
+        let first_lba = partition.offset_bytes / sector;
+        let sectors = partition.size_bytes / sector;
+        let last_lba = first_lba
+            .checked_add(sectors - 1)
+            .ok_or_else(|| Error::Message("GPT partition range overflows".to_string()))?;
+        if first_lba < geometry.first_usable_lba || last_lba > geometry.last_usable_lba {
+            return Err(Error::Message(format!(
+                "GPT partition {} lies outside the usable range {}..{}",
+                partition.number, geometry.first_usable_lba, geometry.last_usable_lba
+            )));
+        }
+        ranges.push((first_lba, last_lba, partition.number));
+
+        let type_guid = Uuid::parse_str(&partition.type_id).map_err(|_| {
+            Error::Message(format!(
+                "invalid GPT type GUID '{}' on partition {}",
+                partition.type_id, partition.number
+            ))
+        })?;
+        let unique_guid = match partition.unique_id.as_deref() {
+            Some(text) => Uuid::parse_str(text).map_err(|_| {
+                Error::Message(format!(
+                    "invalid GPT unique GUID '{text}' on partition {}",
+                    partition.number
+                ))
+            })?,
+            None => Uuid::new_v4(),
+        };
+
+        let offset = slot as usize * STANDARD_ENTRY_SIZE as usize;
+        let entry = &mut entries[offset..offset + STANDARD_ENTRY_SIZE as usize];
+        write_guid(type_guid, &mut entry[0..16]);
+        write_guid(unique_guid, &mut entry[16..32]);
+        entry[32..40].copy_from_slice(&first_lba.to_le_bytes());
+        entry[40..48].copy_from_slice(&last_lba.to_le_bytes());
+
+        let mut attributes = partition.attributes.unwrap_or(0);
+        if partition.bootable {
+            attributes |= 1 << 2;
+        } else {
+            attributes &= !(1 << 2);
+        }
+        entry[48..56].copy_from_slice(&attributes.to_le_bytes());
+
+        let name = partition.name.as_deref().unwrap_or("");
+        for (index, unit) in name.encode_utf16().take(36).enumerate() {
+            entry[56 + index * 2..58 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+
+    ranges.sort_by_key(|range| range.0);
+    for pair in ranges.windows(2) {
+        if pair[0].1 >= pair[1].0 {
+            return Err(Error::Message(format!(
+                "GPT partitions {} and {} overlap",
+                pair[0].2, pair[1].2
+            )));
+        }
+    }
+
+    Ok(entries)
+}
+
+fn build_header(
+    current_lba: u64,
+    alternate_lba: u64,
+    geometry: Geometry,
+    disk_guid: Uuid,
+    entries_lba: u64,
+    entries_crc: u32,
+    sector_len: usize,
+) -> Vec<u8> {
+    let mut header = vec![0u8; sector_len];
+    header[0..8].copy_from_slice(SIGNATURE);
+    header[8..12].copy_from_slice(&REVISION_1_0.to_le_bytes());
+    header[12..16].copy_from_slice(&MIN_HEADER_SIZE.to_le_bytes());
+    // El campo CRC (16..20) y los reservados (20..24) quedan en cero.
+    header[24..32].copy_from_slice(&current_lba.to_le_bytes());
+    header[32..40].copy_from_slice(&alternate_lba.to_le_bytes());
+    header[40..48].copy_from_slice(&geometry.first_usable_lba.to_le_bytes());
+    header[48..56].copy_from_slice(&geometry.last_usable_lba.to_le_bytes());
+    write_guid(disk_guid, &mut header[56..72]);
+    header[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+    header[80..84].copy_from_slice(&STANDARD_ENTRY_COUNT.to_le_bytes());
+    header[84..88].copy_from_slice(&STANDARD_ENTRY_SIZE.to_le_bytes());
+    header[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+
+    let header_crc = crc32(&header[..MIN_HEADER_SIZE as usize]);
+    header[16..20].copy_from_slice(&header_crc.to_le_bytes());
+    header
+}
+
+fn build_protective_mbr(total_lbas: u64, sector_len: usize) -> Vec<u8> {
+    let mut sector = vec![0u8; sector_len];
+    sector[510] = 0x55;
+    sector[511] = 0xAA;
+
+    let entry = &mut sector[446..462];
+    entry[0] = 0x00;
+    entry[1] = 0x00;
+    entry[2] = 0x02;
+    entry[3] = 0x00;
+    entry[4] = 0xEE;
+    entry[5] = 0xFF;
+    entry[6] = 0xFF;
+    entry[7] = 0xFF;
+    entry[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let sectors = total_lbas.saturating_sub(1).min(u64::from(u32::MAX)) as u32;
+    entry[12..16].copy_from_slice(&sectors.to_le_bytes());
+    sector
+}
+
+/// Escribe un GUID en el formato mixto de GPT (campos iniciales little-endian).
+fn write_guid(guid: Uuid, target: &mut [u8]) {
+    let (d1, d2, d3, d4) = guid.as_fields();
+    target[0..4].copy_from_slice(&d1.to_le_bytes());
+    target[4..6].copy_from_slice(&d2.to_le_bytes());
+    target[6..8].copy_from_slice(&d3.to_le_bytes());
+    target[8..16].copy_from_slice(d4);
 }
 
 /// Lee una cabecera en `lba` y, si es válida, carga y valida sus entradas.
