@@ -1,8 +1,8 @@
 //! Operaciones de escritura sobre un disco ya abierto.
 //!
 //! Este módulo orquesta las mutaciones de alto nivel (`clean`, `convert`,
-//! `create partition primary`, `delete partition`, `format`, `active`,
-//! `inactive` y `set id`) sin saber si el origen es una imagen o un
+//! `create partition primary|extended|logical`, `delete partition`, `format`,
+//! `active`, `inactive` y `set id`) sin saber si el origen es una imagen o un
 //! dispositivo de bloque. Recibe cualquier `Read + Write + Seek` para poder
 //! probarse con imágenes en memoria.
 
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::fs::fat32;
-use crate::model::{FileSystem, Partition, Scheme, TableState};
+use crate::model::{FileSystem, Partition, PartitionKind, Scheme, TableState};
 use crate::partition::gpt::{self, STANDARD_ENTRY_COUNT};
 use crate::partition::mbr;
 use crate::partition::{find_free_gap, read_partition_table, zero_range};
@@ -68,15 +68,18 @@ pub fn convert<R: Read + Write + Seek>(
     }
 }
 
-/// Crea una partición primaria en el primer hueco libre alineado.
+/// Crea una partición primaria, extendida o lógica en el primer hueco libre.
 ///
 /// El tamaño por defecto (sin `size=`) es todo el hueco disponible. En GPT se
-/// usa el tipo Microsoft Basic Data; en MBR el tipo 0x07. Requiere que el
-/// disco ya tenga una tabla GPT o MBR (por ejemplo, tras `convert`).
-pub fn create_primary<R: Read + Write + Seek>(
+/// usa el tipo Microsoft Basic Data y solo se admiten primarias. En MBR las
+/// primarias usan 0x07, el contenedor extendido 0x0F y las lógicas 0x07 dentro
+/// de la cadena EBR (numeradas desde 5). Requiere que el disco ya tenga una
+/// tabla GPT o MBR (por ejemplo, tras `convert`).
+pub fn create_partition<R: Read + Write + Seek>(
     reader: &mut R,
     total_size: u64,
     sector_size: u32,
+    kind: PartitionKind,
     size_bytes: Option<u64>,
 ) -> Result<Partition> {
     if size_bytes == Some(0) {
@@ -87,8 +90,25 @@ pub fn create_primary<R: Read + Write + Seek>(
 
     match read_partition_table(reader, total_size, sector_size)? {
         TableState::Present(table) => match table.scheme {
-            Scheme::Gpt => create_gpt_primary(reader, total_size, sector_size, &table, size_bytes),
-            Scheme::Mbr => mbr::create_primary(reader, total_size, sector_size, &table, size_bytes),
+            Scheme::Gpt => match kind {
+                PartitionKind::Primary => {
+                    create_gpt_primary(reader, total_size, sector_size, &table, size_bytes)
+                }
+                PartitionKind::Extended | PartitionKind::Logical => Err(Error::Message(
+                    "Extended and logical partitions are only supported on MBR disks.".to_string(),
+                )),
+            },
+            Scheme::Mbr => match kind {
+                PartitionKind::Primary => {
+                    mbr::create_primary(reader, total_size, sector_size, &table, size_bytes)
+                }
+                PartitionKind::Extended => {
+                    mbr::create_extended(reader, total_size, sector_size, &table, size_bytes)
+                }
+                PartitionKind::Logical => {
+                    mbr::create_logical(reader, total_size, sector_size, &table, size_bytes)
+                }
+            },
         },
         TableState::Absent => Err(Error::Message(
             "The selected disk has no partition table. Use 'convert gpt' or 'convert mbr' first."
@@ -442,7 +462,14 @@ mod tests {
             TableState::Present(table) if table.scheme == Scheme::Gpt && table.partitions.is_empty()
         ));
 
-        let partition = create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        let partition = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
         assert_eq!(partition.offset_bytes, MIB);
         assert_eq!(partition.size_bytes, MIB);
 
@@ -455,12 +482,26 @@ mod tests {
         let mut image = empty_image();
         convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Gpt).unwrap();
 
-        let first = create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        let first = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
         assert_eq!(first.number, 1);
         assert_eq!(first.offset_bytes, MIB);
         assert_eq!(first.type_name, "Microsoft Basic Data");
 
-        let second = create_primary(&mut image, IMAGE_BYTES, SECTOR, None).unwrap();
+        let second = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            None,
+        )
+        .unwrap();
         assert_eq!(second.number, 2);
         assert_eq!(second.offset_bytes, 2 * MIB);
         assert_eq!(second.offset_bytes + second.size_bytes, 16 * MIB - 33 * 512);
@@ -474,7 +515,14 @@ mod tests {
         assert_eq!(table.partitions[0].number, 2);
 
         // El número 1 queda libre y se reutiliza en la siguiente creación.
-        let third = create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        let third = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
         assert_eq!(third.number, 1);
         assert_eq!(third.offset_bytes, MIB);
     }
@@ -541,7 +589,14 @@ mod tests {
     fn cambia_tipo_gpt_y_rechaza_guids_invalidos() {
         let mut image = empty_image();
         convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Gpt).unwrap();
-        create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
 
         set_partition_id(
             &mut image,
@@ -580,8 +635,22 @@ mod tests {
     fn activa_y_desactiva_una_primaria_mbr_de_forma_exclusiva() {
         let mut image = empty_image();
         convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Mbr).unwrap();
-        create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
-        create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
+        create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
 
         set_active(&mut image, IMAGE_BYTES, SECTOR, 1, true).unwrap();
         let table = present_table(&mut image);
@@ -600,7 +669,14 @@ mod tests {
 
         let mut gpt = empty_image();
         convert(&mut gpt, IMAGE_BYTES, SECTOR, Scheme::Gpt).unwrap();
-        create_primary(&mut gpt, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        create_partition(
+            &mut gpt,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
         let error = set_active(&mut gpt, IMAGE_BYTES, SECTOR, 1, true).unwrap_err();
         assert!(matches!(error, Error::Message(msg) if msg.contains("MBR")));
     }
@@ -609,7 +685,14 @@ mod tests {
     fn cambia_tipos_mbr_de_primarias_y_logicas() {
         let mut image = empty_image();
         convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Mbr).unwrap();
-        create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
 
         set_partition_id(&mut image, IMAGE_BYTES, SECTOR, 1, "0x0C", false).unwrap();
         let table = present_table(&mut image);
@@ -628,7 +711,14 @@ mod tests {
         let bytes = 40 * MIB;
         let mut image = Cursor::new(vec![0u8; bytes as usize]);
         convert(&mut image, bytes, SECTOR, Scheme::Gpt).unwrap();
-        let partition = create_primary(&mut image, bytes, SECTOR, Some(36 * MIB)).unwrap();
+        let partition = create_partition(
+            &mut image,
+            bytes,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(36 * MIB),
+        )
+        .unwrap();
         format_partition(
             &mut image,
             bytes,
@@ -656,36 +746,203 @@ mod tests {
         let mut image = empty_image();
         convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Mbr).unwrap();
 
-        let first = create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        let first = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
         assert_eq!(first.number, 1);
         assert_eq!(first.offset_bytes, MIB);
         assert_eq!(first.type_id, "0x07");
 
-        let second = create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(2 * MIB)).unwrap();
+        let second = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(2 * MIB),
+        )
+        .unwrap();
         assert_eq!(second.number, 2);
         assert_eq!(second.offset_bytes, 2 * MIB);
 
         // Hueco entre la segunda partición y el final reutiliza el resto.
-        let third = create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        let third = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
         assert_eq!(third.number, 3);
         assert_eq!(third.offset_bytes, 4 * MIB);
-        let fourth = create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        let fourth = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
         assert_eq!(fourth.number, 4);
 
-        let error = create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap_err();
+        let error = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::Message(msg) if msg.contains("maximum of 4")));
 
         delete_partition(&mut image, IMAGE_BYTES, SECTOR, 2, false).unwrap();
-        let reused = create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        let reused = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
         assert_eq!(reused.number, 2);
         assert_eq!(reused.offset_bytes, 2 * MIB);
+    }
+
+    #[test]
+    fn crea_extendida_y_logicas_mbr_sin_solaparse() {
+        let mut image = empty_image();
+        convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Mbr).unwrap();
+
+        let primary = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
+        assert_eq!(primary.number, 1);
+
+        let extended = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Extended,
+            Some(8 * MIB),
+        )
+        .unwrap();
+        assert_eq!(extended.number, 2);
+        assert_eq!(extended.type_name, "Extended");
+        assert_eq!(extended.type_id, "0x0F");
+        assert!(extended.container);
+        assert_eq!(extended.offset_bytes, 2 * MIB);
+        assert_eq!(extended.size_bytes, 8 * MIB);
+
+        let first_logical = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Logical,
+            Some(2 * MIB),
+        )
+        .unwrap();
+        assert_eq!(first_logical.number, 5);
+        assert_eq!(first_logical.type_name, "Logical");
+        assert!(first_logical.logical);
+        assert_eq!(first_logical.offset_bytes, 3 * MIB);
+        assert_eq!(first_logical.size_bytes, 2 * MIB);
+
+        let second_logical = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Logical,
+            None,
+        )
+        .unwrap();
+        assert_eq!(second_logical.number, 6);
+        assert_eq!(second_logical.offset_bytes, 6 * MIB);
+        assert_eq!(second_logical.size_bytes, 4 * MIB);
+
+        let table = present_table(&mut image);
+        assert_eq!(table.partitions.len(), 4);
+        let logical_numbers: Vec<_> = table
+            .partitions
+            .iter()
+            .filter(|partition| partition.logical)
+            .map(|partition| partition.number)
+            .collect();
+        assert_eq!(logical_numbers, vec![5, 6]);
+
+        let error = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Logical,
+            Some(MIB),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Message(msg) if msg.contains("not enough free space")));
+    }
+
+    #[test]
+    fn valida_extendidas_y_logicas_en_gpt_y_sin_contenedor() {
+        let mut image = empty_image();
+        convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Mbr).unwrap();
+        let error = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Logical,
+            Some(MIB),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Message(msg) if msg.contains("extended partition first")));
+
+        create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Extended,
+            Some(4 * MIB),
+        )
+        .unwrap();
+        let error = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Extended,
+            Some(MIB),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Message(msg) if msg.contains("already has an extended")));
+
+        let mut gpt = empty_image();
+        convert(&mut gpt, IMAGE_BYTES, SECTOR, Scheme::Gpt).unwrap();
+        for kind in [PartitionKind::Extended, PartitionKind::Logical] {
+            let error =
+                create_partition(&mut gpt, IMAGE_BYTES, SECTOR, kind, Some(MIB)).unwrap_err();
+            assert!(matches!(error, Error::Message(msg) if msg.contains("MBR")));
+        }
     }
 
     #[test]
     fn clean_borra_tabla_y_clean_all_borra_todo() {
         let mut image = empty_image();
         convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Mbr).unwrap();
-        create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap();
         assert!(matches!(read_table(&mut image), TableState::Present(_)));
 
         clean(&mut image, IMAGE_BYTES, false).unwrap();
@@ -710,7 +967,14 @@ mod tests {
     #[test]
     fn create_sin_tabla_falla_con_mensaje_claro() {
         let mut image = empty_image();
-        let error = create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap_err();
+        let error = create_partition(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            PartitionKind::Primary,
+            Some(MIB),
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::Message(msg) if msg.contains("no partition table")));
     }
 }
