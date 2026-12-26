@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backend::{Backend, ensure_writable};
 use crate::error::{Error, Result};
-use crate::model::{BusKind, DiskInfo, FileSystem, Partition, Scheme, TableState};
+use crate::model::{BusKind, DiskInfo, FileSystem, Partition, PartitionKind, Scheme, TableState};
 use crate::ops;
 use crate::partition::read_partition_table;
 
@@ -151,9 +151,14 @@ impl Backend for LinuxBackend {
         })
     }
 
-    fn create_primary(&self, disk: &DiskInfo, size_bytes: Option<u64>) -> Result<Partition> {
+    fn create_partition(
+        &self,
+        disk: &DiskInfo,
+        kind: PartitionKind,
+        size_bytes: Option<u64>,
+    ) -> Result<Partition> {
         self.with_writable(disk, |file| {
-            ops::create_primary(file, disk.size_bytes, disk.sector_size, size_bytes)
+            ops::create_partition(file, disk.size_bytes, disk.sector_size, kind, size_bytes)
         })
     }
 
