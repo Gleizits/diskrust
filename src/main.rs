@@ -34,7 +34,7 @@ fn run() -> Result<()> {
     let backend: Box<dyn Backend> = if cli.images.is_empty() {
         if !linux::is_root() {
             eprintln!(
-                "warning: not running as root; system disks may be unreadable. Use --image to inspect disk images without privileges."
+                "warning: not running as root; system disks may be unreadable or unwritable. Use --image to inspect and modify disk images without privileges."
             );
         }
         Box::new(LinuxBackend::new()?)
