@@ -98,6 +98,31 @@ pub struct Partition {
     pub container: bool,
 }
 
+/// Clase de partición que se desea crear en un disco.
+///
+/// Las particiones extendidas y lógicas solo existen en el esquema MBR; GPT
+/// usa únicamente particiones primarias (sin contenedor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionKind {
+    /// Partición primaria (GPT o MBR).
+    Primary,
+    /// Contenedor extendido MBR que aloja particiones lógicas.
+    Extended,
+    /// Partición lógica MBR dentro de un contenedor extendido.
+    Logical,
+}
+
+impl PartitionKind {
+    /// Nombre corto usado en ayuda y mensajes.
+    pub fn label(self) -> &'static str {
+        match self {
+            PartitionKind::Primary => "Primary",
+            PartitionKind::Extended => "Extended",
+            PartitionKind::Logical => "Logical",
+        }
+    }
+}
+
 /// Sistema de archivos que DiskRust puede crear sobre una partición.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileSystem {
