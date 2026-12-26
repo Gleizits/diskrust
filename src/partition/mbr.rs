@@ -323,6 +323,136 @@ pub(crate) fn format_mbr<R: Read + Write + Seek>(
     Ok(())
 }
 
+/// Marca o desmarca una partición primaria MBR como arrancable.
+///
+/// Solo se admiten las cuatro ranuras primarias; una lógica o el contenedor
+/// extendido se rechazan. Al activar se limpia el bit `0x80` de cualquier otra
+/// primaria para que quede un único activo. El resto del sector 0 se conserva.
+pub(crate) fn set_active<R: Read + Write + Seek>(
+    reader: &mut R,
+    sector_size: u32,
+    table: &PartitionTable,
+    number: u32,
+    active: bool,
+) -> Result<()> {
+    validate_sector_size(sector_size)?;
+    let target = table
+        .partitions
+        .iter()
+        .find(|partition| partition.number == number)
+        .ok_or(Error::PartitionNotFound(number))?;
+    if target.logical || target.container || number > 4 {
+        return Err(Error::Message(
+            "Only primary partitions can be marked active or inactive.".to_string(),
+        ));
+    }
+
+    let mut boot = read_lba(reader, 0, sector_size)?;
+    if active {
+        for slot in 0..4usize {
+            let offset = 446 + slot * 16;
+            if slot + 1 != number as usize && boot[offset] == 0x80 {
+                boot[offset] = 0x00;
+            }
+        }
+    }
+    let target_offset = 446 + (number as usize - 1) * 16;
+    boot[target_offset] = if active { 0x80 } else { 0x00 };
+    write_at(reader, 0, &boot)?;
+    Ok(())
+}
+
+/// Cambia el código de tipo de una entrada MBR existente.
+///
+/// En primarias se modifica su entrada del MBR; en el contenedor extendido se
+/// conserva la cadena EBR y solo se admite otro código extendido; en lógicas
+/// se actualiza la entrada de su propio EBR sin reordenar la cadena.
+pub(crate) fn set_partition_type<R: Read + Write + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    sector_size: u32,
+    table: &PartitionTable,
+    number: u32,
+    kind: u8,
+) -> Result<()> {
+    validate_sector_size(sector_size)?;
+    let sector = u64::from(sector_size);
+    let total_lbas = total_size / sector;
+    let target = table
+        .partitions
+        .iter()
+        .find(|partition| partition.number == number)
+        .ok_or(Error::PartitionNotFound(number))?;
+    let requested_extended = EXTENDED_TYPES.contains(&kind);
+
+    if target.logical {
+        if kind == 0 || kind == 0xEE || requested_extended {
+            return Err(Error::Message(format!(
+                "0x{kind:02X} is not a valid type for a logical partition."
+            )));
+        }
+        let extended = table
+            .partitions
+            .iter()
+            .find(|partition| partition.container)
+            .ok_or_else(|| {
+                Error::InvalidPartitionTable(
+                    "logical partition exists without an extended container".to_string(),
+                )
+            })?;
+        let extended_lba = extended.offset_bytes / sector;
+        let slots = read_ebr_slots(reader, total_lbas, sector_size, extended_lba)?;
+        let index = number
+            .checked_sub(5)
+            .map(|value| value as usize)
+            .ok_or(Error::PartitionNotFound(number))?;
+        let slot = slots
+            .iter()
+            .filter(|slot| slot.logical.is_some())
+            .nth(index)
+            .ok_or(Error::PartitionNotFound(number))?;
+        let mut ebr = read_lba(reader, slot.ebr_lba, sector_size)?;
+        ebr[446 + 4] = kind;
+        write_at(reader, slot.ebr_lba * sector, &ebr)?;
+        return Ok(());
+    }
+
+    if number > 4 {
+        return Err(Error::PartitionNotFound(number));
+    }
+
+    if target.container {
+        if !requested_extended {
+            return Err(Error::Message(format!(
+                "An extended partition must keep an extended type (0x05, 0x0F or 0x85), not 0x{kind:02X}."
+            )));
+        }
+    } else {
+        if requested_extended {
+            return Err(Error::Message(
+                "Cannot change a primary partition to an extended type; create an extended partition instead."
+                    .to_string(),
+            ));
+        }
+        if kind == 0 {
+            return Err(Error::Message(
+                "MBR partition type 0x00 is not valid for an existing partition.".to_string(),
+            ));
+        }
+        if kind == 0xEE {
+            return Err(Error::Message(
+                "MBR partition type 0xEE is reserved for the GPT protective MBR.".to_string(),
+            ));
+        }
+    }
+
+    let mut boot = read_lba(reader, 0, sector_size)?;
+    let offset = 446 + (number as usize - 1) * 16 + 4;
+    boot[offset] = kind;
+    write_at(reader, 0, &boot)?;
+    Ok(())
+}
+
 /// Crea una partición primaria MBR en el primer hueco alineado que tenga
 /// espacio. Devuelve la partición creada para que el shell pueda enfocarla.
 pub(crate) fn create_primary<R: Read + Write + Seek>(
@@ -816,6 +946,77 @@ mod tests {
         for lba in [200usize, 400usize] {
             let start = lba * 512;
             assert!(bytes[start..start + 512].iter().all(|byte| *byte == 0));
+        }
+    }
+
+    #[test]
+    fn marca_y_desmarca_primaria_y_rechaza_logicas_o_extendida() {
+        let mut cursor = Cursor::new(build_mbr_image());
+        let table = table_from_cursor(&mut cursor);
+        assert!(table.partitions[0].bootable);
+
+        set_active(&mut cursor, SECTOR, &table, 1, false).unwrap();
+        let table = table_from_cursor(&mut cursor);
+        assert!(!table.partitions[0].bootable);
+
+        set_active(&mut cursor, SECTOR, &table, 1, true).unwrap();
+        let table = table_from_cursor(&mut cursor);
+        assert!(table.partitions[0].bootable);
+
+        for number in [2, 5] {
+            let error = set_active(&mut cursor, SECTOR, &table, number, true).unwrap_err();
+            assert!(matches!(error, Error::Message(msg) if msg.contains("primary")));
+        }
+    }
+
+    #[test]
+    fn cambia_tipo_de_primaria_contenedor_y_logica() {
+        let mut cursor = Cursor::new(build_mbr_image());
+        let table = table_from_cursor(&mut cursor);
+
+        set_partition_type(&mut cursor, TOTAL_LBAS * 512, SECTOR, &table, 1, 0x0C).unwrap();
+        let table = table_from_cursor(&mut cursor);
+        assert_eq!(table.partitions[0].type_id, "0x0C");
+        assert!(table.partitions[0].bootable);
+        assert_eq!(table.disk_id.as_deref(), Some("0x12345678"));
+
+        set_partition_type(&mut cursor, TOTAL_LBAS * 512, SECTOR, &table, 5, 0x83).unwrap();
+        let table = table_from_cursor(&mut cursor);
+        let logicals: Vec<_> = table
+            .partitions
+            .iter()
+            .filter(|partition| partition.logical)
+            .collect();
+        assert_eq!(logicals[0].type_id, "0x83");
+        assert_eq!(logicals[0].offset_bytes, 201 * 512);
+        assert_eq!(logicals[1].type_id, "0x0B");
+        assert_eq!(logicals[1].offset_bytes, 401 * 512);
+
+        set_partition_type(&mut cursor, TOTAL_LBAS * 512, SECTOR, &table, 6, 0x07).unwrap();
+        let table = table_from_cursor(&mut cursor);
+        let logicals: Vec<_> = table
+            .partitions
+            .iter()
+            .filter(|partition| partition.logical)
+            .collect();
+        assert_eq!(logicals[0].type_id, "0x83");
+        assert_eq!(logicals[1].type_id, "0x07");
+
+        // El contenedor solo acepta otro tipo extendido.
+        set_partition_type(&mut cursor, TOTAL_LBAS * 512, SECTOR, &table, 2, 0x05).unwrap();
+        let table = table_from_cursor(&mut cursor);
+        assert!(table.partitions[1].container);
+        let error =
+            set_partition_type(&mut cursor, TOTAL_LBAS * 512, SECTOR, &table, 2, 0x07).unwrap_err();
+        assert!(matches!(error, Error::Message(msg) if msg.contains("extended")));
+
+        for (number, kind) in [(1, 0x00), (1, 0xEE), (1, 0x0F), (5, 0x0F), (5, 0x00)] {
+            let error =
+                set_partition_type(&mut cursor, TOTAL_LBAS * 512, SECTOR, &table, number, kind)
+                    .unwrap_err();
+            assert!(
+                matches!(error, Error::Message(msg) if msg.contains("valid") || msg.contains("extended") || msg.contains("reserved"))
+            );
         }
     }
 }
