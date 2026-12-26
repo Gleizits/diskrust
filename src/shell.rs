@@ -11,7 +11,7 @@ use crate::backend::Backend;
 use crate::command::{self, Command, DetailTarget, ListTarget, SelectTarget};
 use crate::error::{Error, Result};
 use crate::format::{Align, Table, format_size};
-use crate::model::{DiskInfo, FileSystem, Partition, Scheme, TableState};
+use crate::model::{DiskInfo, FileSystem, Partition, PartitionKind, Scheme, TableState};
 
 /// Resultado de ejecutar una línea: seguir con el bucle o terminarlo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +111,9 @@ impl<W: Write> Shell<W> {
             Command::Detail(DetailTarget::Partition) => self.detail_partition()?,
             Command::Clean { all } => self.clean_disk(all)?,
             Command::Convert(scheme) => self.convert_disk(scheme)?,
-            Command::CreatePartition { size_bytes } => self.create_partition(size_bytes)?,
+            Command::CreatePartition { kind, size_bytes } => {
+                self.create_partition(kind, size_bytes)?
+            }
             Command::DeletePartition {
                 override_protection,
             } => self.delete_partition(override_protection)?,
@@ -382,9 +384,9 @@ impl<W: Write> Shell<W> {
         Ok(())
     }
 
-    fn create_partition(&mut self, size_bytes: Option<u64>) -> Result<()> {
+    fn create_partition(&mut self, kind: PartitionKind, size_bytes: Option<u64>) -> Result<()> {
         let disk = self.selected_disk_info()?;
-        let created = self.backend.create_primary(&disk, size_bytes)?;
+        let created = self.backend.create_partition(&disk, kind, size_bytes)?;
         // DiskPart enfoca automáticamente la partición recién creada.
         self.selected_partition = Some(created.number);
         writeln!(self.out)?;
@@ -541,8 +543,9 @@ The following commands are available:
   detail partition      Shows detailed information about the selected partition.
   clean [all]           Erases the partition table of the selected disk.
   convert gpt|mbr       Converts an empty selected disk to GPT or MBR.
-  create partition primary [size=<n>]
-                        Creates a primary partition on the selected disk.
+  create partition primary|extended|logical [size=<n>]
+                        Creates a primary, extended or logical partition on
+                        the selected disk (extended/logical require MBR).
   delete partition [override]
                         Deletes the selected partition.
   format fs=fat32 [label=<label>] [quick]
@@ -573,7 +576,7 @@ fn help_for(topic: &str) -> Option<&'static str> {
             "convert gpt | convert mbr\n    Converts an empty selected disk to GPT or MBR.\n    Use 'clean' first if the disk contains partitions."
         }
         "create" => {
-            "create partition primary [size=<n>]\n    Creates a primary partition on the selected disk.\n    size defaults to MB (for example size=100 or size=64MB).\n    If size is omitted, all available space is used."
+            "create partition primary [size=<n>]\n    Creates a primary partition on the selected disk.\n\ncreate partition extended [size=<n>]\n    Creates an extended partition container on an MBR disk.\n    Only one extended partition can exist per disk.\n\ncreate partition logical [size=<n>]\n    Creates a logical partition inside the extended partition (MBR only).\n\n    size defaults to MB (for example size=100 or size=64MB).\n    If size is omitted, all available space in the target area is used."
         }
         "delete" => {
             "delete partition [override]\n    Deletes the selected partition.\n    Use override to delete a protected GPT partition."
@@ -646,7 +649,12 @@ mod tests {
             Ok(())
         }
 
-        fn create_primary(&self, disk: &DiskInfo, size_bytes: Option<u64>) -> Result<Partition> {
+        fn create_partition(
+            &self,
+            disk: &DiskInfo,
+            kind: PartitionKind,
+            size_bytes: Option<u64>,
+        ) -> Result<Partition> {
             let mut disks = self.disks.borrow_mut();
             let target = disks
                 .iter_mut()
@@ -661,32 +669,92 @@ mod tests {
                     ));
                 }
             };
-            let number = (1..)
-                .find(|number| {
-                    !table
+            if table.scheme == Scheme::Gpt && kind != PartitionKind::Primary {
+                return Err(Error::Message(
+                    "Extended and logical partitions are only supported on MBR disks.".to_string(),
+                ));
+            }
+            if kind == PartitionKind::Extended
+                && table.partitions.iter().any(|partition| partition.container)
+            {
+                return Err(Error::Message(
+                    "The disk already has an extended partition.".to_string(),
+                ));
+            }
+            if kind == PartitionKind::Logical
+                && !table.partitions.iter().any(|partition| partition.container)
+            {
+                return Err(Error::Message(
+                    "The disk does not have an extended partition. Create an extended partition first."
+                        .to_string(),
+                ));
+            }
+            let number = match kind {
+                PartitionKind::Logical => {
+                    table
                         .partitions
                         .iter()
-                        .any(|partition| partition.number == *number)
-                })
-                .unwrap();
+                        .filter(|partition| partition.logical)
+                        .map(|partition| partition.number)
+                        .max()
+                        .unwrap_or(4)
+                        + 1
+                }
+                _ => (1..)
+                    .find(|number| {
+                        !table
+                            .partitions
+                            .iter()
+                            .any(|partition| partition.number == *number && !partition.logical)
+                    })
+                    .unwrap(),
+            };
             let size = size_bytes.unwrap_or(table.free_bytes).min(table.free_bytes);
             let offset = table
                 .partitions
                 .last()
                 .map(|partition| partition.offset_bytes + partition.size_bytes)
                 .unwrap_or(1024 * 1024);
-            let partition = Partition {
-                number,
-                type_name: "Microsoft Basic Data".to_string(),
-                type_id: "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7".to_string(),
-                size_bytes: size,
-                offset_bytes: offset,
-                bootable: false,
-                name: None,
-                unique_id: Some("99999999-aaaa-bbbb-cccc-dddddddddddd".to_string()),
-                attributes: Some(0),
-                logical: false,
-                container: false,
+            let partition = match kind {
+                PartitionKind::Primary => Partition {
+                    number,
+                    type_name: "Microsoft Basic Data".to_string(),
+                    type_id: "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7".to_string(),
+                    size_bytes: size,
+                    offset_bytes: offset,
+                    bootable: false,
+                    name: None,
+                    unique_id: Some("99999999-aaaa-bbbb-cccc-dddddddddddd".to_string()),
+                    attributes: Some(0),
+                    logical: false,
+                    container: false,
+                },
+                PartitionKind::Extended => Partition {
+                    number,
+                    type_name: "Extended".to_string(),
+                    type_id: "0x0F".to_string(),
+                    size_bytes: size,
+                    offset_bytes: offset,
+                    bootable: false,
+                    name: None,
+                    unique_id: None,
+                    attributes: None,
+                    logical: false,
+                    container: true,
+                },
+                PartitionKind::Logical => Partition {
+                    number,
+                    type_name: "Logical".to_string(),
+                    type_id: "0x07".to_string(),
+                    size_bytes: size,
+                    offset_bytes: offset,
+                    bootable: false,
+                    name: None,
+                    unique_id: None,
+                    attributes: None,
+                    logical: true,
+                    container: false,
+                },
             };
             table.free_bytes = table.free_bytes.saturating_sub(size);
             table.partitions.push(partition.clone());
@@ -1078,12 +1146,51 @@ mod tests {
     }
 
     #[test]
+    fn crea_extendida_y_logicas_mbr_en_script() {
+        let (output, result) = shell_with_input(
+            "select disk 0\n\
+             clean\n\
+             convert mbr\n\
+             create partition primary size=4MB\n\
+             create partition extended size=8MB\n\
+             create partition logical size=2MB\n\
+             create partition logical size=1MB\n\
+             detail partition\n\
+             list partition\n\
+             help create\n",
+        );
+        result.unwrap();
+        assert!(
+            output.contains("DiskPart successfully converted the selected disk to MBR format.")
+        );
+        assert!(output.contains("DiskPart succeeded in creating the specified partition."));
+        assert!(output.contains("Partition  : 6"));
+        assert!(output.contains("Type       : Logical"));
+        assert!(output.contains("Logical    : Yes"));
+        assert!(output.contains("Extended"));
+        assert!(output.contains("Logical"));
+        assert!(output.contains("create partition extended [size=<n>]"));
+        assert!(output.contains("create partition logical [size=<n>]"));
+    }
+
+    #[test]
+    fn logical_requiere_contenedor_extendido_en_shell() {
+        let (_, result) =
+            shell_with_input("select disk 0\nconvert mbr\ncreate partition logical size=1MB\n");
+        assert!(matches!(
+            result,
+            Err(Error::Script { line: 3, error })
+                if matches!(&*error, Error::Message(message) if message.contains("extended partition first"))
+        ));
+    }
+
+    #[test]
     fn help_incluye_los_comandos_de_escritura() {
         let (output, result) = shell_with_input("help\nhelp create\nhelp delete\n");
         result.unwrap();
         assert!(output.contains("clean [all]"));
         assert!(output.contains("convert gpt|mbr"));
-        assert!(output.contains("create partition primary [size=<n>]"));
+        assert!(output.contains("create partition primary|extended|logical [size=<n>]"));
         assert!(output.contains("delete partition [override]"));
         assert!(output.contains("format fs=fat32"));
         assert!(output.contains("active"));
