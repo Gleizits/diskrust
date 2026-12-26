@@ -11,7 +11,7 @@ use crate::backend::Backend;
 use crate::command::{self, Command, DetailTarget, ListTarget, SelectTarget};
 use crate::error::{Error, Result};
 use crate::format::{Align, Table, format_size};
-use crate::model::{DiskInfo, Partition, TableState};
+use crate::model::{DiskInfo, Partition, Scheme, TableState};
 
 /// Resultado de ejecutar una línea: seguir con el bucle o terminarlo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +109,12 @@ impl<W: Write> Shell<W> {
             Command::Select(SelectTarget::Partition(number)) => self.select_partition(number)?,
             Command::Detail(DetailTarget::Disk) => self.detail_disk()?,
             Command::Detail(DetailTarget::Partition) => self.detail_partition()?,
+            Command::Clean { all } => self.clean_disk(all)?,
+            Command::Convert(scheme) => self.convert_disk(scheme)?,
+            Command::CreatePartition { size_bytes } => self.create_partition(size_bytes)?,
+            Command::DeletePartition {
+                override_protection,
+            } => self.delete_partition(override_protection)?,
             Command::Rescan => self.rescan()?,
             Command::Help(topic) => self.show_help(topic.as_deref())?,
             Command::Exit => return Ok(Flow::Exit),
@@ -343,6 +349,55 @@ impl<W: Write> Shell<W> {
         Ok(())
     }
 
+    fn clean_disk(&mut self, all: bool) -> Result<()> {
+        let disk = self.selected_disk_info()?;
+        self.backend.clean_disk(&disk, all)?;
+        self.selected_partition = None;
+        writeln!(self.out)?;
+        writeln!(self.out, "DiskPart succeeded in cleaning the disk.")?;
+        Ok(())
+    }
+
+    fn convert_disk(&mut self, scheme: Scheme) -> Result<()> {
+        let disk = self.selected_disk_info()?;
+        self.backend.convert_disk(&disk, scheme)?;
+        self.selected_partition = None;
+        writeln!(self.out)?;
+        writeln!(
+            self.out,
+            "DiskPart successfully converted the selected disk to {} format.",
+            scheme.label()
+        )?;
+        Ok(())
+    }
+
+    fn create_partition(&mut self, size_bytes: Option<u64>) -> Result<()> {
+        let disk = self.selected_disk_info()?;
+        let created = self.backend.create_primary(&disk, size_bytes)?;
+        // DiskPart enfoca automáticamente la partición recién creada.
+        self.selected_partition = Some(created.number);
+        writeln!(self.out)?;
+        writeln!(
+            self.out,
+            "DiskPart succeeded in creating the specified partition."
+        )?;
+        Ok(())
+    }
+
+    fn delete_partition(&mut self, override_protection: bool) -> Result<()> {
+        let number = self.selected_partition.ok_or(Error::NoPartitionSelected)?;
+        let disk = self.selected_disk_info()?;
+        self.backend
+            .delete_partition(&disk, number, override_protection)?;
+        self.selected_partition = None;
+        writeln!(self.out)?;
+        writeln!(
+            self.out,
+            "DiskPart successfully deleted the selected partition."
+        )?;
+        Ok(())
+    }
+
     fn rescan(&mut self) -> Result<()> {
         let disks = self.backend.list_disks()?;
 
@@ -425,6 +480,12 @@ The following commands are available:
   select partition <n>  Selects a partition and gives it focus.
   detail disk           Shows detailed information about the selected disk.
   detail partition      Shows detailed information about the selected partition.
+  clean [all]           Erases the partition table of the selected disk.
+  convert gpt|mbr       Converts an empty selected disk to GPT or MBR.
+  create partition primary [size=<n>]
+                        Creates a primary partition on the selected disk.
+  delete partition [override]
+                        Deletes the selected partition.
   rescan                Re-reads the disk and partition information.
   help [command]        Shows this help or help for a command.
   exit                  Exits DiskRust.";
@@ -440,6 +501,18 @@ fn help_for(topic: &str) -> Option<&'static str> {
         "detail" => {
             "detail disk\n    Shows detailed information about the selected disk.\n\ndetail partition\n    Shows detailed information about the selected partition."
         }
+        "clean" => {
+            "clean [all]\n    Erases the partition table of the selected disk.\n    'clean all' overwrites the entire disk with zeros."
+        }
+        "convert" => {
+            "convert gpt | convert mbr\n    Converts an empty selected disk to GPT or MBR.\n    Use 'clean' first if the disk contains partitions."
+        }
+        "create" => {
+            "create partition primary [size=<n>]\n    Creates a primary partition on the selected disk.\n    size defaults to MB (for example size=100 or size=64MB).\n    If size is omitted, all available space is used."
+        }
+        "delete" => {
+            "delete partition [override]\n    Deletes the selected partition.\n    Use override to delete a protected GPT partition."
+        }
         "rescan" => "rescan\n    Re-reads the disk and partition information.",
         "help" | "?" => "help [command]\n    Shows this help or help for a command.",
         "exit" | "quit" => "exit\n    Exits DiskRust.",
@@ -451,18 +524,121 @@ fn help_for(topic: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::io::Cursor;
 
     use crate::model::{BusKind, PartitionTable, Scheme};
 
-    /// Backend en memoria que devuelve siempre la misma lista de discos.
+    /// Backend en memoria que imita las operaciones de escritura para probar
+    /// el shell sin tocar archivos ni dispositivos reales.
     struct MockBackend {
-        disks: Vec<DiskInfo>,
+        disks: RefCell<Vec<DiskInfo>>,
     }
 
     impl Backend for MockBackend {
         fn list_disks(&self) -> Result<Vec<DiskInfo>> {
-            Ok(self.disks.clone())
+            Ok(self.disks.borrow().clone())
+        }
+
+        fn clean_disk(&self, disk: &DiskInfo, _all: bool) -> Result<()> {
+            let mut disks = self.disks.borrow_mut();
+            let target = disks
+                .iter_mut()
+                .find(|candidate| candidate.id == disk.id)
+                .ok_or(Error::DiskNotFound(disk.id))?;
+            target.table = TableState::Absent;
+            Ok(())
+        }
+
+        fn convert_disk(&self, disk: &DiskInfo, scheme: Scheme) -> Result<()> {
+            let mut disks = self.disks.borrow_mut();
+            let target = disks
+                .iter_mut()
+                .find(|candidate| candidate.id == disk.id)
+                .ok_or(Error::DiskNotFound(disk.id))?;
+            target.table = TableState::Present(PartitionTable {
+                scheme,
+                disk_id: Some(match scheme {
+                    Scheme::Gpt => "00112233-4455-6677-8899-aabbccddeeff".to_string(),
+                    Scheme::Mbr => "0x12345678".to_string(),
+                }),
+                free_bytes: target.size_bytes,
+                partitions: Vec::new(),
+                notes: Vec::new(),
+            });
+            Ok(())
+        }
+
+        fn create_primary(&self, disk: &DiskInfo, size_bytes: Option<u64>) -> Result<Partition> {
+            let mut disks = self.disks.borrow_mut();
+            let target = disks
+                .iter_mut()
+                .find(|candidate| candidate.id == disk.id)
+                .ok_or(Error::DiskNotFound(disk.id))?;
+            let table = match &mut target.table {
+                TableState::Present(table) => table,
+                _ => {
+                    return Err(Error::Message(
+                        "The selected disk has no partition table. Use 'convert gpt' or 'convert mbr' first."
+                            .to_string(),
+                    ));
+                }
+            };
+            let number = (1..)
+                .find(|number| {
+                    !table
+                        .partitions
+                        .iter()
+                        .any(|partition| partition.number == *number)
+                })
+                .unwrap();
+            let size = size_bytes.unwrap_or(table.free_bytes).min(table.free_bytes);
+            let offset = table
+                .partitions
+                .last()
+                .map(|partition| partition.offset_bytes + partition.size_bytes)
+                .unwrap_or(1024 * 1024);
+            let partition = Partition {
+                number,
+                type_name: "Microsoft Basic Data".to_string(),
+                type_id: "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7".to_string(),
+                size_bytes: size,
+                offset_bytes: offset,
+                bootable: false,
+                name: None,
+                unique_id: Some("99999999-aaaa-bbbb-cccc-dddddddddddd".to_string()),
+                attributes: Some(0),
+                logical: false,
+                container: false,
+            };
+            table.free_bytes = table.free_bytes.saturating_sub(size);
+            table.partitions.push(partition.clone());
+            Ok(partition)
+        }
+
+        fn delete_partition(
+            &self,
+            disk: &DiskInfo,
+            number: u32,
+            _override_protection: bool,
+        ) -> Result<()> {
+            let mut disks = self.disks.borrow_mut();
+            let target = disks
+                .iter_mut()
+                .find(|candidate| candidate.id == disk.id)
+                .ok_or(Error::DiskNotFound(disk.id))?;
+            let table = match &mut target.table {
+                TableState::Present(table) => table,
+                _ => return Err(Error::PartitionNotFound(number)),
+            };
+            let index = table
+                .partitions
+                .iter()
+                .position(|partition| partition.number == number)
+                .ok_or(Error::PartitionNotFound(number))?;
+            let removed = table.partitions.remove(index);
+            table.free_bytes = table.free_bytes.saturating_add(removed.size_bytes);
+            Ok(())
         }
     }
 
@@ -513,7 +689,9 @@ mod tests {
                 notes: Vec::new(),
             }),
         };
-        MockBackend { disks: vec![disk] }
+        MockBackend {
+            disks: RefCell::new(vec![disk]),
+        }
     }
 
     fn shell_with_input(input: &str) -> (String, Result<()>) {
@@ -641,5 +819,82 @@ mod tests {
         shell.run_interactive(input).unwrap();
         let output = String::from_utf8(shell.out.clone()).unwrap();
         assert_eq!(output, "DISKPART> \n");
+    }
+
+    #[test]
+    fn clean_convert_create_y_delete_funcionan_en_script() {
+        let (output, result) = shell_with_input(
+            "select disk 0\n\
+             clean\n\
+             convert gpt\n\
+             create partition primary size=64MB\n\
+             detail partition\n\
+             delete partition\n\
+             list partition\n",
+        );
+        result.unwrap();
+        assert!(output.contains("DiskPart succeeded in cleaning the disk."));
+        assert!(
+            output.contains("DiskPart successfully converted the selected disk to GPT format.")
+        );
+        assert!(output.contains("DiskPart succeeded in creating the specified partition."));
+        assert!(output.contains("Partition  : 1"));
+        assert!(output.contains("Size       : 64 MB"));
+        assert!(output.contains("Type       : Microsoft Basic Data"));
+        assert!(output.contains("DiskPart successfully deleted the selected partition."));
+        assert!(output.contains("There are no partitions on this disk to show."));
+    }
+
+    #[test]
+    fn delete_limpia_la_particion_seleccionada() {
+        let (_, result) = shell_with_input(
+            "select disk 0\n\
+             select partition 1\n\
+             delete partition\n\
+             detail partition\n",
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Script { line: 4, error }) if matches!(*error, Error::NoPartitionSelected)
+        ));
+    }
+
+    #[test]
+    fn create_sobre_disco_sin_tabla_explica_el_error() {
+        let (_, result) = shell_with_input("select disk 0\nclean\ncreate partition primary\n");
+        assert!(matches!(
+            result,
+            Err(Error::Script { line: 3, error })
+                if matches!(&*error, Error::Message(message) if message.contains("no partition table"))
+        ));
+    }
+
+    #[test]
+    fn operaciones_de_escritura_requieren_seleccion() {
+        for command in ["clean", "convert gpt", "create partition primary"] {
+            let (_, result) = shell_with_input(&format!("{command}\n"));
+            assert!(matches!(
+                result,
+                Err(Error::Script { line: 1, error })
+                    if matches!(*error, Error::NoDiskSelected)
+            ));
+        }
+
+        let (_, result) = shell_with_input("delete partition\n");
+        assert!(matches!(
+            result,
+            Err(Error::Script { line: 1, error })
+                if matches!(*error, Error::NoPartitionSelected)
+        ));
+    }
+
+    #[test]
+    fn help_incluye_los_comandos_de_escritura() {
+        let (output, result) = shell_with_input("help\nhelp create\nhelp delete\n");
+        result.unwrap();
+        assert!(output.contains("clean [all]"));
+        assert!(output.contains("convert gpt|mbr"));
+        assert!(output.contains("create partition primary [size=<n>]"));
+        assert!(output.contains("delete partition [override]"));
     }
 }
