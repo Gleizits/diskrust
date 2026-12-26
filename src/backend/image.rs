@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backend::{Backend, ensure_writable};
 use crate::error::{Error, Result};
-use crate::model::{BusKind, DiskInfo, Partition, Scheme, TableState};
+use crate::model::{BusKind, DiskInfo, FileSystem, Partition, Scheme, TableState};
 use crate::ops;
 use crate::partition::read_partition_table;
 
@@ -156,6 +156,52 @@ impl Backend for ImageBackend {
             )
         })
     }
+
+    fn format_partition(
+        &self,
+        disk: &DiskInfo,
+        number: u32,
+        filesystem: FileSystem,
+        label: Option<&str>,
+        quick: bool,
+    ) -> Result<()> {
+        self.with_writable(disk, |file| {
+            ops::format_partition(
+                file,
+                disk.size_bytes,
+                disk.sector_size,
+                number,
+                filesystem,
+                label,
+                quick,
+            )
+        })
+    }
+
+    fn set_active(&self, disk: &DiskInfo, number: u32, active: bool) -> Result<()> {
+        self.with_writable(disk, |file| {
+            ops::set_active(file, disk.size_bytes, disk.sector_size, number, active)
+        })
+    }
+
+    fn set_partition_id(
+        &self,
+        disk: &DiskInfo,
+        number: u32,
+        id: &str,
+        override_protection: bool,
+    ) -> Result<()> {
+        self.with_writable(disk, |file| {
+            ops::set_partition_id(
+                file,
+                disk.size_bytes,
+                disk.sector_size,
+                number,
+                id,
+                override_protection,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
@@ -266,5 +312,46 @@ mod tests {
         backend.clean_disk(&disk, false).unwrap();
         let disk = backend.list_disks().unwrap().remove(0);
         assert_eq!(disk.table, TableState::Absent);
+    }
+
+    #[test]
+    fn formatea_cambia_tipo_y_activa_persistiendo_en_imagen() {
+        let size = 37 * 1024 * 1024;
+        let temp = TempImage::new(&vec![0u8; size]);
+        let backend = ImageBackend::new([temp.path.clone()]).unwrap();
+        let disk = backend.list_disks().unwrap().remove(0);
+        backend.convert_disk(&disk, Scheme::Mbr).unwrap();
+        let disk = backend.list_disks().unwrap().remove(0);
+        let partition = backend
+            .create_primary(&disk, Some(36 * 1024 * 1024))
+            .unwrap();
+        let disk = backend.list_disks().unwrap().remove(0);
+
+        backend
+            .format_partition(
+                &disk,
+                partition.number,
+                FileSystem::Fat32,
+                Some("Data"),
+                true,
+            )
+            .unwrap();
+        backend
+            .set_partition_id(&disk, partition.number, "0x0C", false)
+            .unwrap();
+        backend.set_active(&disk, partition.number, true).unwrap();
+
+        let raw = fs::read(&temp.path).unwrap();
+        let start = partition.offset_bytes as usize;
+        assert_eq!(&raw[start + 510..start + 512], &[0x55, 0xAA]);
+        assert_eq!(&raw[start + 71..start + 82], b"DATA       ");
+
+        let disk = backend.list_disks().unwrap().remove(0);
+        let table = match &disk.table {
+            TableState::Present(table) => table,
+            other => panic!("se esperaba tabla presente, llegó {other:?}"),
+        };
+        assert_eq!(table.partitions[0].type_id, "0x0C");
+        assert!(table.partitions[0].bootable);
     }
 }
