@@ -1,9 +1,9 @@
 # DiskRust
 
 Clon de **DiskPart** de Windows escrito en Rust para Linux/WSL2. Incluye REPL
-interactivo, modo script, lectura validada de tablas **GPT** y **MBR** y
-operaciones básicas de escritura sobre la tabla de particiones, tanto en
-imágenes de disco como en dispositivos de bloque reales.
+interactivo, modo script, lectura validada de tablas **GPT** y **MBR**,
+operaciones de escritura sobre la tabla de particiones y formateo **FAT32**
+propio, tanto en imágenes de disco como en dispositivos de bloque reales.
 
 ## Estado actual
 
@@ -17,7 +17,10 @@ imágenes de disco como en dispositivos de bloque reales.
 - [x] `convert gpt` / `convert mbr` sobre discos vacíos.
 - [x] `create partition primary [size=<n>]` en GPT y MBR.
 - [x] `delete partition [override]` en GPT y MBR, incluidas lógicas y extendidas.
-- [ ] Formateo de sistemas de archivos y otros comandos de escritura (volúmenes, atributos, etc.).
+- [x] `format fs=fat32 [label=<label>] [quick]` con BPB, FSInfo, copia de respaldo y dos FAT propias.
+- [x] `active` / `inactive` para particiones primarias MBR (un único activo).
+- [x] `set id=<id> [override]` para cambiar el tipo en GPT (GUID) y MBR (hex).
+- [ ] Sistemas de archivos adicionales (ext4, NTFS/exFAT), volúmenes y atributos GPT avanzados.
 
 ## Requisitos
 
@@ -25,8 +28,8 @@ imágenes de disco como en dispositivos de bloque reales.
 - En modo discos reales: Linux con `/sys/block` y permisos de root para leer
   y escribir `/dev/sdX`; sin permisos el disco se lista pero su tabla aparece
   como no disponible y las escrituras fallan con un error claro.
-- Esta fase no formatea sistemas de archivos: solo administra la tabla de
-  particiones.
+- El único sistema de archivos que DiskRust crea actualmente es FAT32; no
+  monta volúmenes ni invoca utilidades externas de formateo.
 
 ## Uso
 
@@ -61,7 +64,7 @@ rescan
 exit
 ```
 
-Ejemplo de creación de una tabla GPT con dos particiones:
+Ejemplo de creación, formateo y ajuste de una tabla GPT:
 
 ```text
 rem Borra la tabla anterior y crea una GPT nueva
@@ -70,13 +73,31 @@ clean
 convert gpt
 create partition primary size=16MB
 create partition primary
+select partition 1
+format fs=fat32 label=DATA quick
+set id=0fc63daf-8483-4772-8e79-3d69d8477de4
 list partition
 detail disk
 ```
 
-> **Precaución:** `clean`, `convert`, `create` y `delete` modifican el disco.
-> En WSL2 o en pruebas use siempre `--image`; en discos reales revise dos veces
-> el número de disco seleccionado antes de ejecutar una operación destructiva.
+Ejemplo de particionado MBR con partición activa:
+
+```text
+select disk 0
+convert mbr
+create partition primary size=4MB
+create partition primary size=4MB
+select partition 1
+active
+select partition 2
+set id=0x0c
+list partition
+```
+
+> **Precaución:** `clean`, `convert`, `create`, `delete`, `format` y `set`
+> modifican el disco. `format` sin `quick` pone a cero toda la partición. En
+> WSL2 o en pruebas use siempre `--image`; en discos reales revise dos veces el
+> número de disco seleccionado antes de ejecutar una operación destructiva.
 
 Comandos disponibles:
 
@@ -92,6 +113,9 @@ Comandos disponibles:
 | `convert gpt` / `convert mbr` | Convierte el disco seleccionado (debe estar vacío; use `clean` antes). |
 | `create partition primary [size=<n>]` | Crea una partición primaria; si omite `size` usa todo el hueco libre. |
 | `delete partition [override]` | Borra la partición seleccionada; `override` permite borrar una partición GPT protegida. |
+| `format fs=fat32 [label=<label>] [quick]` | Formatea la partición seleccionada como FAT32. `label` admite hasta 11 caracteres ASCII; `quick` solo reinicia los metadatos (sin `quick` se pone a cero toda la partición antes). |
+| `active` / `inactive` | Marca o desmarca como arrancable una partición primaria MBR; no se admite en GPT, lógicas ni contenedores extendidos. |
+| `set id=<id> [override]` | Cambia el tipo de la partición seleccionada: GUID de tipo GPT o código hexadecimal MBR (por ejemplo `0x0C`). `override` permite cambiar una partición GPT protegida. |
 | `rescan` | Vuelve a leer discos y particiones; limpia selecciones obsoletas. |
 | `help [comando]` | Muestra la ayuda general o la de un comando. |
 | `exit` / `quit` | Termina la sesión. |
@@ -119,7 +143,26 @@ plano sin colores para facilitar scripts y comparaciones.
   EBR y se renumeran las restantes desde 5. Al borrar el contenedor extendido
   se eliminan también sus EBR.
 - **Protección GPT:** una partición con el bit 0 de atributos (partición
-  requerida) necesita `delete partition override`.
+  requerida) necesita `override` tanto en `delete partition override` como en
+  `set id=<id> override`.
+- **FAT32:** se escribe un diseño válido con 32 sectores reservados, sector de
+  arranque con BPB, FSInfo en el sector 1 (y respaldo en el 7), copia del
+  arranque en el sector 6, dos tablas FAT idénticas y un cluster raíz vacío.
+  El tamaño de cluster se ajusta al volumen con el límite estándar de 65,525
+  clusters mínimos; se admiten sectores lógicos de 512, 1024, 2048 y 4096
+  bytes. La etiqueta se normaliza a mayúsculas y se rellena a 11 bytes, y
+  `format` nunca escribe fuera de los límites de la partición.
+- **Formateo completo vs. rápido:** `quick` solo reinicia los metadatos de
+  FAT32 (reservados, FATs y cluster raíz); sin `quick` se sobrescribe con
+  ceros toda la partición antes de escribir la estructura FAT32.
+- **`active` / `inactive`:** solo afectan a particiones primarias MBR de las
+  cuatro ranuras. Al activar una partición se quita el bit `0x80` de cualquier
+  otra primaria; el resto del MBR se conserva.
+- **`set id`:** en GPT valida que el GUID sea válido y no nulo y actualiza el
+  nombre descriptivo conocido; en MBR acepta códigos hexadecimales de uno o
+  dos dígitos. En MBR no se permite convertir una primaria en extendida ni
+  usar `0x00`/`0xEE`, las lógicas actualizan solo su EBR y el contenedor
+  extendido solo admite otro código extendido.
 - **Discos reales:** tras escribir se hace `fsync` y se solicita al kernel
   releer la tabla con `BLKRRPART` (el ioctl es best-effort; si el disco está
   en uso puede requerir `rescan` o reiniciar).
@@ -135,8 +178,11 @@ src/
   size.rs          Interpretación de tamaños (MB por defecto, unidades binarias).
   format.rs        Formato de tamaños y tablas de texto alineadas.
   command.rs       Parser de la gramática DiskPart -> enum Command.
-  ops.rs           Clean, convert, create primary y delete sobre un Reader/Writer.
+  ops.rs           Clean, convert, create, delete, format, active y set id.
   shell.rs         Estado de sesión, bucle interactivo y ejecución.
+  fs/
+    mod.rs         Módulo de creación de sistemas de archivos.
+    fat32.rs       Generador FAT32 (BPB, FSInfo, copia, FATs y raíz).
   backend/
     mod.rs         Trait Backend (consulta y operaciones de escritura).
     image.rs       Implementación sobre archivos de imagen.
@@ -151,13 +197,15 @@ Capas:
 
 1. **`partition`** lee y escribe bytes y devuelve tipos de `model`; no conoce
    el REPL ni los backends.
-2. **`ops`** implementa las mutaciones de alto nivel sobre `Read + Write + Seek`
+2. **`fs`** construye sistemas de archivos dentro de una partición usando los
+   helpers de `partition`; tampoco conoce el REPL ni los backends.
+3. **`ops`** implementa las mutaciones de alto nivel sobre `Read + Write + Seek`
    y decide entre GPT y MBR; tampoco conoce el REPL.
-3. **`backend`** traduce un origen (imagen o sysfs/dispositivo) a `Vec<DiskInfo>`
+4. **`backend`** traduce un origen (imagen o sysfs/dispositivo) a `Vec<DiskInfo>`
    y abre el recurso en lectura/escritura para delegar en `ops`.
-4. **`command`** convierte texto en comandos tipados sin ejecutar nada.
-5. **`shell`** une backend + comandos + presentación y mantiene la selección.
-6. **`main`** solo cablea las piezas.
+5. **`command`** convierte texto en comandos tipados sin ejecutar nada.
+6. **`shell`** une backend + comandos + presentación y mantiene la selección.
+7. **`main`** solo cablea las piezas.
 
 Para añadir un comando nuevo: se agrega la variante en `command::Command`, se
 parsea en `command::parse` y se maneja en `Shell::execute_line`. Para una nueva
@@ -189,12 +237,14 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-La suite incluye 56 pruebas unitarias: parser de comandos, interpretación de
+La suite incluye 69 pruebas unitarias: parser de comandos, interpretación de
 tamaños, formato de tablas, GPT válido/corrupto con respaldo, MBR con lógicas
 y ciclos, escritura GPT/MBR en memoria, borrado de lógicas y contenedores,
+geometría FAT32 y formateo completo/rápido, `active`/`inactive`, `set id`,
 backends con sysfs/imágenes simuladas y flujos completos del shell en modo
 script e interactivo. Las imágenes GPT y MBR generadas también se validaron
-manualmente con `sgdisk -v` y `sfdisk -V`.
+manualmente con `sgdisk -v` y `sfdisk -V`; el sistema FAT32 se comprobó con
+`blkid -p` y `file -s` sobre la partición extraída.
 
 ## Seguridad
 
