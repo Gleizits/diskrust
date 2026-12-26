@@ -15,12 +15,18 @@ propio, tanto en imágenes de disco como en dispositivos de bloque reales.
 - [x] Lector MBR propio: primarias, contenedor extendido y cadena de EBR con detección de ciclos.
 - [x] `clean` / `clean all` para borrar la tabla de particiones.
 - [x] `convert gpt` / `convert mbr` sobre discos vacíos.
-- [x] `create partition primary [size=<n>]` en GPT y MBR.
+- [x] `create partition primary|extended|logical [size=<n>]` en GPT y MBR.
 - [x] `delete partition [override]` en GPT y MBR, incluidas lógicas y extendidas.
 - [x] `format fs=fat32 [label=<label>] [quick]` con BPB, FSInfo, copia de respaldo y dos FAT propias.
 - [x] `active` / `inactive` para particiones primarias MBR (un único activo).
 - [x] `set id=<id> [override]` para cambiar el tipo en GPT (GUID) y MBR (hex).
 - [ ] Sistemas de archivos adicionales (ext4, NTFS/exFAT), volúmenes y atributos GPT avanzados.
+
+### Próximas fases
+
+- **Fase 5:** redimensionado (`shrink` / `extend`) y ajuste del sistema de archivos.
+- **Fase 6:** sistemas de archivos adicionales (ext4, NTFS/exFAT), volúmenes y asignación/montaje.
+- **Fase 7:** atributos GPT avanzados, nombres/uniqueid y salida JSON/auditoría.
 
 ## Requisitos
 
@@ -94,6 +100,20 @@ set id=0x0c
 list partition
 ```
 
+Ejemplo de contenedor extendido y particiones lógicas MBR:
+
+```text
+select disk 0
+convert mbr
+create partition primary size=4MB
+create partition extended size=100MB
+create partition logical size=40MB
+create partition logical
+select partition 6
+format fs=fat32 label=LOGICAL quick
+list partition
+```
+
 > **Precaución:** `clean`, `convert`, `create`, `delete`, `format` y `set`
 > modifican el disco. `format` sin `quick` pone a cero toda la partición. En
 > WSL2 o en pruebas use siempre `--image`; en discos reales revise dos veces el
@@ -111,7 +131,7 @@ Comandos disponibles:
 | `detail partition` | Muestra información detallada de la partición seleccionada. |
 | `clean [all]` | Borra la tabla del disco seleccionado. `clean` pone a cero el primer y último MiB; `clean all` borra todo el disco. |
 | `convert gpt` / `convert mbr` | Convierte el disco seleccionado (debe estar vacío; use `clean` antes). |
-| `create partition primary [size=<n>]` | Crea una partición primaria; si omite `size` usa todo el hueco libre. |
+| `create partition primary|extended|logical [size=<n>]` | Crea una partición primaria, un contenedor extendido o una partición lógica; si omite `size` usa todo el hueco libre disponible. `extended` y `logical` solo se admiten en MBR; `logical` requiere un contenedor extendido previo. |
 | `delete partition [override]` | Borra la partición seleccionada; `override` permite borrar una partición GPT protegida. |
 | `format fs=fat32 [label=<label>] [quick]` | Formatea la partición seleccionada como FAT32. `label` admite hasta 11 caracteres ASCII; `quick` solo reinicia los metadatos (sin `quick` se pone a cero toda la partición antes). |
 | `active` / `inactive` | Marca o desmarca como arrancable una partición primaria MBR; no se admite en GPT, lógicas ni contenedores extendidos. |
@@ -139,9 +159,13 @@ plano sin colores para facilitar scripts y comparaciones.
   copias del arreglo de entradas con CRC32 válidos. Los números de partición
   corresponden a la ranura GPT y se reutiliza la primera ranura libre.
 - **MBR:** se conserva el código de arranque y la firma de disco existentes
-  al crear o borrar primarias. Al borrar una lógica se reconstruye la cadena
-  EBR y se renumeran las restantes desde 5. Al borrar el contenedor extendido
-  se eliminan también sus EBR.
+  al crear o borrar particiones. Solo puede existir un contenedor extendido
+  (tipo `0x0F`), que se inicializa con un EBR vacío válido. Las particiones
+  lógicas se numeran desde 5, tienen su propio EBR en la cadena y sus datos se
+  alinean cuando el hueco lo permite; la primera lógica reutiliza el EBR
+  inicial del contenedor. Al borrar una lógica se reconstruye la cadena EBR
+  conservando las posiciones de datos y se renumeran las restantes desde 5. Al
+  borrar el contenedor extendido se eliminan también sus EBR.
 - **Protección GPT:** una partición con el bit 0 de atributos (partición
   requerida) necesita `override` tanto en `delete partition override` como en
   `set id=<id> override`.
@@ -178,7 +202,7 @@ src/
   size.rs          Interpretación de tamaños (MB por defecto, unidades binarias).
   format.rs        Formato de tamaños y tablas de texto alineadas.
   command.rs       Parser de la gramática DiskPart -> enum Command.
-  ops.rs           Clean, convert, create, delete, format, active y set id.
+  ops.rs           Clean, convert, create primary/extended/logical, delete, format, active y set id.
   shell.rs         Estado de sesión, bucle interactivo y ejecución.
   fs/
     mod.rs         Módulo de creación de sistemas de archivos.
@@ -237,14 +261,15 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-La suite incluye 69 pruebas unitarias: parser de comandos, interpretación de
+La suite incluye 74 pruebas unitarias: parser de comandos, interpretación de
 tamaños, formato de tablas, GPT válido/corrupto con respaldo, MBR con lógicas
-y ciclos, escritura GPT/MBR en memoria, borrado de lógicas y contenedores,
-geometría FAT32 y formateo completo/rápido, `active`/`inactive`, `set id`,
-backends con sysfs/imágenes simuladas y flujos completos del shell en modo
-script e interactivo. Las imágenes GPT y MBR generadas también se validaron
-manualmente con `sgdisk -v` y `sfdisk -V`; el sistema FAT32 se comprobó con
-`blkid -p` y `file -s` sobre la partición extraída.
+y ciclos, escritura GPT/MBR en memoria, creación de primarias, extendida y
+lógicas MBR, borrado de lógicas y contenedores, geometría FAT32 y formateo
+completo/rápido, `active`/`inactive`, `set id`, backends con sysfs/imágenes
+simuladas y flujos completos del shell en modo script e interactivo. Las
+imágenes GPT y MBR generadas también se validaron manualmente con `sgdisk -v`
+y `sfdisk -V`; el sistema FAT32 se comprobó con `blkid -p` y `file -s` sobre la
+partición extraída.
 
 ## Seguridad
 
