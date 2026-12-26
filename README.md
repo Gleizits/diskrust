@@ -1,26 +1,32 @@
 # DiskRust
 
-Clon de **DiskPart** de Windows escrito en Rust para Linux/WSL2. Esta primera
-fase implementa la **lectura** de discos: REPL interactivo, modo script,
-detección de discos y lectura validada de tablas de particiones **GPT** y
-**MBR** (incluidas particiones lógicas en cadena EBR).
+Clon de **DiskPart** de Windows escrito en Rust para Linux/WSL2. Incluye REPL
+interactivo, modo script, lectura validada de tablas **GPT** y **MBR** y
+operaciones básicas de escritura sobre la tabla de particiones, tanto en
+imágenes de disco como en dispositivos de bloque reales.
 
 ## Estado actual
 
 - [x] REPL con gramática estilo DiskPart (`list`, `select`, `detail`, `rescan`, `help`, `exit`).
 - [x] Modo script (`--script`), detiene en el primer error con número de línea.
 - [x] Backend de imágenes de disco (`--image`, repetible) seguro para WSL2 y pruebas.
-- [x] Backend Linux para discos reales usando `/sys/block` y `/dev/*` (solo lectura).
+- [x] Backend Linux para discos reales usando `/sys/block` y `/dev/*`.
 - [x] Lector GPT propio: CRC32 de cabecera y entradas, y respaldo automático en el último LBA.
 - [x] Lector MBR propio: primarias, contenedor extendido y cadena de EBR con detección de ciclos.
-- [ ] Escritura (crear/borrar particiones, `clean`, formateo, etc.) — próxima fase.
+- [x] `clean` / `clean all` para borrar la tabla de particiones.
+- [x] `convert gpt` / `convert mbr` sobre discos vacíos.
+- [x] `create partition primary [size=<n>]` en GPT y MBR.
+- [x] `delete partition [override]` en GPT y MBR, incluidas lógicas y extendidas.
+- [ ] Formateo de sistemas de archivos y otros comandos de escritura (volúmenes, atributos, etc.).
 
 ## Requisitos
 
 - Rust con soporte para edition 2024 (probado con `rustc 1.101.0`).
 - En modo discos reales: Linux con `/sys/block` y permisos de root para leer
-  `/dev/sdX`; sin permisos el disco se lista pero su tabla aparece como
-  no disponible.
+  y escribir `/dev/sdX`; sin permisos el disco se lista pero su tabla aparece
+  como no disponible y las escrituras fallan con un error claro.
+- Esta fase no formatea sistemas de archivos: solo administra la tabla de
+  particiones.
 
 ## Uso
 
@@ -41,7 +47,7 @@ cargo run -- --image disco.img --script comandos.txt
 cargo run
 ```
 
-Ejemplo de script:
+Ejemplo de script de solo lectura:
 
 ```text
 rem Comandos de ejemplo
@@ -55,6 +61,23 @@ rescan
 exit
 ```
 
+Ejemplo de creación de una tabla GPT con dos particiones:
+
+```text
+rem Borra la tabla anterior y crea una GPT nueva
+select disk 0
+clean
+convert gpt
+create partition primary size=16MB
+create partition primary
+list partition
+detail disk
+```
+
+> **Precaución:** `clean`, `convert`, `create` y `delete` modifican el disco.
+> En WSL2 o en pruebas use siempre `--image`; en discos reales revise dos veces
+> el número de disco seleccionado antes de ejecutar una operación destructiva.
+
 Comandos disponibles:
 
 | Comando | Descripción |
@@ -65,6 +88,10 @@ Comandos disponibles:
 | `select partition <n>` | Selecciona una partición del disco seleccionado. |
 | `detail disk` | Muestra información detallada del disco seleccionado. |
 | `detail partition` | Muestra información detallada de la partición seleccionada. |
+| `clean [all]` | Borra la tabla del disco seleccionado. `clean` pone a cero el primer y último MiB; `clean all` borra todo el disco. |
+| `convert gpt` / `convert mbr` | Convierte el disco seleccionado (debe estar vacío; use `clean` antes). |
+| `create partition primary [size=<n>]` | Crea una partición primaria; si omite `size` usa todo el hueco libre. |
+| `delete partition [override]` | Borra la partición seleccionada; `override` permite borrar una partición GPT protegida. |
 | `rescan` | Vuelve a leer discos y particiones; limpia selecciones obsoletas. |
 | `help [comando]` | Muestra la ayuda general o la de un comando. |
 | `exit` / `quit` | Termina la sesión. |
@@ -72,6 +99,30 @@ Comandos disponibles:
 Las líneas vacías y los comentarios (`rem ...` o `# ...`) se ignoran. Los
 comandos no distinguen mayúsculas de minúsculas. La salida de tabla usa texto
 plano sin colores para facilitar scripts y comparaciones.
+
+### Detalles de escritura
+
+- **Tamaños:** sin sufijo se interpretan como MB (`size=100` = 100 MB). Se
+  aceptan `B`, `KB`, `MB`, `GB`, `TB` (y sus variantes `KiB`, `MiB`, etc.),
+  siempre con unidades binarias (1 MB = 1024 × 1024 bytes).
+- **Alineación:** las particiones nuevas se alinean a 1 MiB cuando el disco
+  tiene espacio suficiente; en imágenes muy pequeñas se alinean a un sector.
+- **Tipo por defecto:** GPT usa el GUID de Microsoft Basic Data; MBR usa el
+  código `0x07`.
+- **Selección automática:** al crear una partición queda seleccionada para
+  poder usar `detail partition` o `delete partition` de inmediato.
+- **GPT:** cada escritura regenera el MBR protectivo, ambas cabeceras y ambas
+  copias del arreglo de entradas con CRC32 válidos. Los números de partición
+  corresponden a la ranura GPT y se reutiliza la primera ranura libre.
+- **MBR:** se conserva el código de arranque y la firma de disco existentes
+  al crear o borrar primarias. Al borrar una lógica se reconstruye la cadena
+  EBR y se renumeran las restantes desde 5. Al borrar el contenedor extendido
+  se eliminan también sus EBR.
+- **Protección GPT:** una partición con el bit 0 de atributos (partición
+  requerida) necesita `delete partition override`.
+- **Discos reales:** tras escribir se hace `fsync` y se solicita al kernel
+  releer la tabla con `BLKRRPART` (el ioctl es best-effort; si el disco está
+  en uso puede requerir `rescan` o reiniciar).
 
 ## Arquitectura
 
@@ -81,39 +132,49 @@ src/
   cli.rs           Argumentos externos con clap (--image, --script).
   error.rs         Error central con Display/Error implementados a mano.
   model.rs         Dominio: DiskInfo, PartitionTable, Partition, esquemas.
+  size.rs          Interpretación de tamaños (MB por defecto, unidades binarias).
   format.rs        Formato de tamaños y tablas de texto alineadas.
   command.rs       Parser de la gramática DiskPart -> enum Command.
+  ops.rs           Clean, convert, create primary y delete sobre un Reader/Writer.
   shell.rs         Estado de sesión, bucle interactivo y ejecución.
   backend/
-    mod.rs         Trait Backend (contrato de origen de discos).
+    mod.rs         Trait Backend (consulta y operaciones de escritura).
     image.rs       Implementación sobre archivos de imagen.
     linux.rs       Implementación sobre /sys/block y /dev/*.
   partition/
-    mod.rs         Detección MBR/GPT y lectura por LBA.
-    gpt.rs         Parser/validador GPT con respaldo.
-    mbr.rs         Parser MBR + EBR.
+    mod.rs         Detección, geometría y helpers de lectura/escritura por LBA.
+    gpt.rs         Lector/escritor GPT con CRC32 y respaldo.
+    mbr.rs         Lector/escritor MBR + EBR.
 ```
 
 Capas:
 
-1. **`partition`** lee bytes y devuelve tipos de `model`; no conoce el REPL.
-2. **`backend`** traduce un origen (imagen o sysfs) a `Vec<DiskInfo>`.
-3. **`command`** convierte texto en comandos tipados sin ejecutar nada.
-4. **`shell`** une backend + comandos + presentación y mantiene la selección.
-5. **`main`** solo cablea las piezas.
+1. **`partition`** lee y escribe bytes y devuelve tipos de `model`; no conoce
+   el REPL ni los backends.
+2. **`ops`** implementa las mutaciones de alto nivel sobre `Read + Write + Seek`
+   y decide entre GPT y MBR; tampoco conoce el REPL.
+3. **`backend`** traduce un origen (imagen o sysfs/dispositivo) a `Vec<DiskInfo>`
+   y abre el recurso en lectura/escritura para delegar en `ops`.
+4. **`command`** convierte texto en comandos tipados sin ejecutar nada.
+5. **`shell`** une backend + comandos + presentación y mantiene la selección.
+6. **`main`** solo cablea las piezas.
 
 Para añadir un comando nuevo: se agrega la variante en `command::Command`, se
-parsea en `command::parse` y se maneja en `Shell::execute_line`. Para añadir
-operaciones de escritura: se amplía el trait `Backend` con los métodos nuevos
-y se implementan en `image.rs` y `linux.rs` sin tocar el parser.
+parsea en `command::parse` y se maneja en `Shell::execute_line`. Para una nueva
+operación de escritura: se implementa la lógica en `ops`/`partition`, se añade
+el método al trait `Backend` y se implementa en `image.rs` y `linux.rs`.
 
 ## Decisiones de diseño
 
 - **GPT/MBR propios** en lugar de crates externos: la especificación es
   acotada, se valida con CRC32 y las pruebas cubren respaldo y casos dañados.
+- **Disposición GPT estándar al escribir:** 128 entradas de 128 bytes. Las
+  escrituras regeneran ambas copias; si una partición existente no cabe en el
+  rango utilizable estándar o se solapa, la operación se rechaza en lugar de
+  corromper la tabla.
 - **Aritmética defensiva**: todos los cálculos de LBA usan `u64` con
   `checked_*`; se limitan cantidad y tamaño de entradas para no leer de más
-  ante cabeceras maliciosas.
+  ante cabeceras maliciosas o discos MBR demasiado grandes.
 - **Errores separados por capa**: `Usage` para sintaxis, `InvalidPartitionTable`
   para tablas dañadas, `Unavailable` dentro de `TableState` para fallos de
   acceso (por ejemplo, permisos) sin impedir listar el disco.
@@ -124,16 +185,20 @@ y se implementan en `image.rs` y `linux.rs` sin tocar el parser.
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-La suite incluye 39 pruebas unitarias: parser de comandos, formato de tablas,
-GPT válido y corrupto con respaldo, MBR con lógicas y ciclos, backends con
-sysfs/imágenes simuladas y flujos completos del shell en modo script e
-interactivo.
+La suite incluye 56 pruebas unitarias: parser de comandos, interpretación de
+tamaños, formato de tablas, GPT válido/corrupto con respaldo, MBR con lógicas
+y ciclos, escritura GPT/MBR en memoria, borrado de lógicas y contenedores,
+backends con sysfs/imágenes simuladas y flujos completos del shell en modo
+script e interactivo. Las imágenes GPT y MBR generadas también se validaron
+manualmente con `sgdisk -v` y `sfdisk -V`.
 
 ## Seguridad
 
-Esta fase no modifica discos. Aun así, se recomienda usar `--image` en WSL2
-para probar sin privilegios y sin riesgo sobre el disco del sistema.
+Los comandos de escritura modifican la tabla de particiones de forma
+irreversible sin respaldo automático. Use `--image` en WSL2 para probar sin
+privilegios y sin riesgo sobre el disco del sistema. `clean all` sobrescribe
+todo el disco con ceros y puede tardar mucho en discos grandes.
