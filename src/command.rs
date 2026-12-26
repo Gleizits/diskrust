@@ -6,7 +6,7 @@
 //! distinción de mayúsculas/minúsculas y argumentos separados por espacios.
 
 use crate::error::{Error, Result};
-use crate::model::Scheme;
+use crate::model::{FileSystem, Scheme};
 use crate::size::parse_size;
 
 /// Comando ya interpretado.
@@ -15,10 +15,27 @@ pub enum Command {
     List(ListTarget),
     Select(SelectTarget),
     Detail(DetailTarget),
-    Clean { all: bool },
+    Clean {
+        all: bool,
+    },
     Convert(Scheme),
-    CreatePartition { size_bytes: Option<u64> },
-    DeletePartition { override_protection: bool },
+    CreatePartition {
+        size_bytes: Option<u64>,
+    },
+    DeletePartition {
+        override_protection: bool,
+    },
+    Format {
+        filesystem: FileSystem,
+        label: Option<String>,
+        quick: bool,
+    },
+    Active,
+    Inactive,
+    SetId {
+        id: String,
+        override_protection: bool,
+    },
     Rescan,
     Help(Option<String>),
     Exit,
@@ -71,6 +88,16 @@ pub fn parse(line: &str) -> Result<Option<Command>> {
         "convert" => parse_convert(&tokens)?,
         "create" => parse_create(&tokens)?,
         "delete" => parse_delete(&tokens)?,
+        "format" => parse_format(&tokens)?,
+        "active" => {
+            expect_len(&tokens, 1, "Usage: active")?;
+            Command::Active
+        }
+        "inactive" => {
+            expect_len(&tokens, 1, "Usage: inactive")?;
+            Command::Inactive
+        }
+        "set" => parse_set(&tokens)?,
         "rescan" => {
             expect_len(&tokens, 1, "Usage: rescan")?;
             Command::Rescan
@@ -210,6 +237,85 @@ fn parse_delete(tokens: &[&str]) -> Result<Command> {
     }
 }
 
+fn parse_format(tokens: &[&str]) -> Result<Command> {
+    const USAGE: &str = "Usage: format fs=fat32 [label=<label>] [quick]";
+    if tokens.len() < 2 {
+        return Err(usage(USAGE));
+    }
+
+    let mut filesystem = None;
+    let mut label = None;
+    let mut quick = false;
+    for token in &tokens[1..] {
+        if token.eq_ignore_ascii_case("quick") {
+            if quick {
+                return Err(usage("The quick option was specified more than once."));
+            }
+            quick = true;
+            continue;
+        }
+        let Some((key, value)) = token.split_once('=') else {
+            return Err(usage(USAGE));
+        };
+        if value.is_empty() {
+            return Err(usage(USAGE));
+        }
+        if key.eq_ignore_ascii_case("fs") {
+            if filesystem.is_some() {
+                return Err(usage("The fs option was specified more than once."));
+            }
+            filesystem = Some(match value.to_ascii_lowercase().as_str() {
+                "fat32" => FileSystem::Fat32,
+                other => {
+                    return Err(usage(&format!(
+                        "Unsupported file system '{other}'. Only fs=fat32 is currently supported."
+                    )));
+                }
+            });
+        } else if key.eq_ignore_ascii_case("label") {
+            if label.is_some() {
+                return Err(usage("The label option was specified more than once."));
+            }
+            label = Some(value.to_string());
+        } else {
+            return Err(usage(USAGE));
+        }
+    }
+
+    let Some(filesystem) = filesystem else {
+        return Err(usage(
+            "The 'fs' option is required. Usage: format fs=fat32 [label=<label>] [quick]",
+        ));
+    };
+    Ok(Command::Format {
+        filesystem,
+        label,
+        quick,
+    })
+}
+
+fn parse_set(tokens: &[&str]) -> Result<Command> {
+    const USAGE: &str = "Usage: set id=<id> [override]";
+    if tokens.len() < 2 || tokens.len() > 3 {
+        return Err(usage(USAGE));
+    }
+    let Some((key, value)) = tokens[1].split_once('=') else {
+        return Err(usage(USAGE));
+    };
+    if !key.eq_ignore_ascii_case("id") || value.is_empty() {
+        return Err(usage(USAGE));
+    }
+    let override_protection = match tokens.get(2) {
+        None => false,
+        Some(option) if option.eq_ignore_ascii_case("override") => true,
+        Some(_) => return Err(usage(USAGE)),
+    };
+    Ok(Command::SetId {
+        id: value.to_string(),
+        override_protection,
+    })
+}
+
 fn parse_number(token: &str) -> Result<u32> {
     token
         .parse::<u32>()
@@ -301,6 +407,38 @@ mod tests {
                 override_protection: true
             })
         );
+        assert_eq!(
+            parse("format fs=fat32").unwrap(),
+            Some(Command::Format {
+                filesystem: FileSystem::Fat32,
+                label: None,
+                quick: false
+            })
+        );
+        assert_eq!(
+            parse("FORMAT label=Data fs=FAT32 quick").unwrap(),
+            Some(Command::Format {
+                filesystem: FileSystem::Fat32,
+                label: Some("Data".to_string()),
+                quick: true
+            })
+        );
+        assert_eq!(parse("active").unwrap(), Some(Command::Active));
+        assert_eq!(parse("INACTIVE").unwrap(), Some(Command::Inactive));
+        assert_eq!(
+            parse("set id=0x0C").unwrap(),
+            Some(Command::SetId {
+                id: "0x0C".to_string(),
+                override_protection: false
+            })
+        );
+        assert_eq!(
+            parse("SET ID=0fc63daf-8483-4772-8e79-3d69d8477de4 OVERRIDE").unwrap(),
+            Some(Command::SetId {
+                id: "0fc63daf-8483-4772-8e79-3d69d8477de4".to_string(),
+                override_protection: true
+            })
+        );
         assert_eq!(parse("rescan").unwrap(), Some(Command::Rescan));
         assert_eq!(parse("exit").unwrap(), Some(Command::Exit));
         assert_eq!(parse("quit").unwrap(), Some(Command::Exit));
@@ -348,6 +486,35 @@ mod tests {
             parse("delete partition force"),
             Err(Error::Usage(_))
         ));
+        assert!(matches!(parse("format"), Err(Error::Usage(_))));
+        assert!(matches!(parse("format quick"), Err(Error::Usage(_))));
+        assert!(matches!(parse("format fs=ext4"), Err(Error::Usage(_))));
+        assert!(matches!(
+            parse("format fs=fat32 fs=fat32"),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            parse("format fs=fat32 label=A label=B"),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            parse("format fs=fat32 quick quick"),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            parse("format fs=fat32 label="),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(
+            parse("format fs=fat32 unit=512"),
+            Err(Error::Usage(_))
+        ));
+        assert!(matches!(parse("active now"), Err(Error::Usage(_))));
+        assert!(matches!(parse("inactive now"), Err(Error::Usage(_))));
+        assert!(matches!(parse("set"), Err(Error::Usage(_))));
+        assert!(matches!(parse("set id="), Err(Error::Usage(_))));
+        assert!(matches!(parse("set id 0x07"), Err(Error::Usage(_))));
+        assert!(matches!(parse("set id=0x07 force"), Err(Error::Usage(_))));
         assert!(matches!(parse("rescan now"), Err(Error::Usage(_))));
         assert!(matches!(parse("exit now"), Err(Error::Usage(_))));
         assert!(matches!(parse("help a b"), Err(Error::Usage(_))));
