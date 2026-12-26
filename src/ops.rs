@@ -1,24 +1,25 @@
 //! Operaciones de escritura sobre un disco ya abierto.
 //!
 //! Este módulo orquesta las mutaciones de alto nivel (`clean`, `convert`,
-//! `create partition primary` y `delete partition`) sin saber si el origen es
-//! una imagen o un dispositivo de bloque. Recibe cualquier `Read + Write +
-//! Seek` para poder probarse con imágenes en memoria.
+//! `create partition primary`, `delete partition`, `format`, `active`,
+//! `inactive` y `set id`) sin saber si el origen es una imagen o un
+//! dispositivo de bloque. Recibe cualquier `Read + Write + Seek` para poder
+//! probarse con imágenes en memoria.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, Write};
 
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
-use crate::model::{Partition, Scheme, TableState};
+use crate::fs::fat32;
+use crate::model::{FileSystem, Partition, Scheme, TableState};
 use crate::partition::gpt::{self, STANDARD_ENTRY_COUNT};
 use crate::partition::mbr;
-use crate::partition::{find_free_gap, read_partition_table};
+use crate::partition::{find_free_gap, read_partition_table, zero_range};
 
 /// Tamaño de cada extremo que se borra en un `clean` normal (1 MiB), suficiente
 /// para eliminar MBR, GPT primario y GPT de respaldo.
 const WIPE_BYTES: u64 = 1024 * 1024;
-const ZERO_CHUNK: usize = 64 * 1024;
 
 const GPT_DEFAULT_TYPE: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
 const GPT_DEFAULT_TYPE_NAME: &str = "Microsoft Basic Data";
@@ -148,6 +149,182 @@ pub fn delete_partition<R: Read + Write + Seek>(
     }
 }
 
+/// Formatea una partición existente con el sistema de archivos indicado.
+///
+/// La operación solo escribe dentro de los límites de la partición y no
+/// modifica la tabla de particiones. No se permite formatear el contenedor
+/// extendido de un esquema MBR, pero sí una partición lógica individual.
+pub fn format_partition<R: Read + Write + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    sector_size: u32,
+    number: u32,
+    filesystem: FileSystem,
+    label: Option<&str>,
+    quick: bool,
+) -> Result<()> {
+    let table = read_table_with_partition(reader, total_size, sector_size, number)?;
+    let partition = table
+        .partitions
+        .iter()
+        .find(|partition| partition.number == number)
+        .expect("la tabla contiene la partición solicitada");
+    if partition.container {
+        return Err(Error::Message(format!(
+            "Partition {number} is an extended partition container and cannot be formatted."
+        )));
+    }
+    if partition.size_bytes == 0 {
+        return Err(Error::Message(format!(
+            "Partition {number} has no space to format."
+        )));
+    }
+    let end = partition
+        .offset_bytes
+        .checked_add(partition.size_bytes)
+        .ok_or_else(|| Error::Message("partition range overflows".to_string()))?;
+    if end > total_size {
+        return Err(Error::Message(format!(
+            "Partition {number} extends beyond the end of the disk."
+        )));
+    }
+
+    match filesystem {
+        FileSystem::Fat32 => fat32::format(
+            reader,
+            partition.offset_bytes,
+            partition.size_bytes,
+            sector_size,
+            label,
+            quick,
+        ),
+    }
+}
+
+/// Marca o desmarca una partición primaria MBR como arrancable.
+///
+/// Como en DiskPart, `active`/`inactive` solo se admiten en discos MBR con
+/// particiones primarias (no en GPT, lógicas ni contenedores extendidos). Al
+/// activar una partición se limpia el indicador de cualquier otra primaria
+/// para dejar un único activo.
+pub fn set_active<R: Read + Write + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    sector_size: u32,
+    number: u32,
+    active: bool,
+) -> Result<()> {
+    let table = read_table_with_partition(reader, total_size, sector_size, number)?;
+    match table.scheme {
+        Scheme::Gpt => Err(Error::Message(
+            "The active and inactive commands are only supported on MBR disks.".to_string(),
+        )),
+        Scheme::Mbr => mbr::set_active(reader, sector_size, &table, number, active),
+    }
+}
+
+/// Cambia el identificador de tipo de una partición.
+///
+/// En GPT `id` debe ser un GUID de tipo válido y no nulo; las particiones con
+/// el atributo de "requerida" (bit 0) exigen `allow_protected` (`override`).
+/// En MBR `id` es un código hexadecimal de uno o dos dígitos, con prefijo
+/// `0x` opcional (por ejemplo `07` o `0x0C`).
+pub fn set_partition_id<R: Read + Write + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    sector_size: u32,
+    number: u32,
+    id: &str,
+    allow_protected: bool,
+) -> Result<()> {
+    let mut table = read_table_with_partition(reader, total_size, sector_size, number)?;
+    let target = table
+        .partitions
+        .iter()
+        .find(|partition| partition.number == number)
+        .expect("la tabla contiene la partición solicitada")
+        .clone();
+
+    match table.scheme {
+        Scheme::Gpt => {
+            if target.attributes.unwrap_or(0) & 1 != 0 && !allow_protected {
+                return Err(Error::Message(
+                    "The selected partition is protected. Use 'set id=<id> override' to change its type."
+                        .to_string(),
+                ));
+            }
+            let guid = Uuid::parse_str(id.trim())
+                .map_err(|_| Error::Message(format!("Invalid GPT partition type GUID '{id}'.")))?;
+            if guid.is_nil() {
+                return Err(Error::Message(
+                    "GPT partition type GUID cannot be all zeros.".to_string(),
+                ));
+            }
+            let canonical = guid.to_string();
+            let type_name = gpt::gpt_type_name(&canonical).to_string();
+            for partition in &mut table.partitions {
+                if partition.number == number {
+                    partition.type_id = canonical.clone();
+                    partition.type_name = type_name.clone();
+                    break;
+                }
+            }
+            let disk_guid = parse_disk_guid(table.disk_id.as_deref())?;
+            gpt::write_gpt(
+                reader,
+                total_size,
+                sector_size,
+                disk_guid,
+                &table.partitions,
+            )
+        }
+        Scheme::Mbr => {
+            let kind = parse_mbr_type(id)?;
+            mbr::set_partition_type(reader, total_size, sector_size, &table, number, kind)
+        }
+    }
+}
+
+fn read_table_with_partition<R: Read + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    sector_size: u32,
+    number: u32,
+) -> Result<crate::model::PartitionTable> {
+    let table = match read_partition_table(reader, total_size, sector_size)? {
+        TableState::Present(table) => table,
+        TableState::Absent => return Err(Error::PartitionNotFound(number)),
+        TableState::Unavailable(reason) => {
+            return Err(Error::Message(format!(
+                "cannot read the partition table: {reason}"
+            )));
+        }
+    };
+    if !table
+        .partitions
+        .iter()
+        .any(|partition| partition.number == number)
+    {
+        return Err(Error::PartitionNotFound(number));
+    }
+    Ok(table)
+}
+
+fn parse_mbr_type(text: &str) -> Result<u8> {
+    let trimmed = text.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() || hex.len() > 2 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::Message(format!(
+            "Invalid MBR partition type '{text}'. Use a hexadecimal code such as 0x07."
+        )));
+    }
+    u8::from_str_radix(hex, 16)
+        .map_err(|_| Error::Message(format!("Invalid MBR partition type '{text}'.")))
+}
+
 fn create_gpt_primary<R: Read + Write + Seek>(
     reader: &mut R,
     total_size: u64,
@@ -230,27 +407,12 @@ fn choose_alignment(region_start: u64, region_end: u64, sector_size: u32) -> u64
     }
 }
 
-fn zero_range<R: Write + Seek>(writer: &mut R, offset: u64, length: u64) -> Result<()> {
-    if length == 0 {
-        return Ok(());
-    }
-    writer.seek(SeekFrom::Start(offset))?;
-    let zeros = vec![0u8; ZERO_CHUNK];
-    let mut remaining = length;
-    while remaining > 0 {
-        let chunk = remaining.min(ZERO_CHUNK as u64) as usize;
-        writer.write_all(&zeros[..chunk])?;
-        remaining -= chunk as u64;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
 
-    use crate::model::PartitionTable;
+    use crate::model::{FileSystem, PartitionTable};
 
     const SECTOR: u32 = 512;
     const IMAGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -344,8 +506,149 @@ mod tests {
         assert!(matches!(error, Error::Message(msg) if msg.contains("protected")));
         assert_eq!(present_table(&mut image).partitions.len(), 1);
 
+        let error = set_partition_id(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            1,
+            "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Message(msg) if msg.contains("protected")));
+        set_partition_id(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            1,
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+            true,
+        )
+        .unwrap();
+        let table = present_table(&mut image);
+        assert_eq!(table.partitions[0].type_name, "Linux Filesystem");
+        assert_eq!(
+            table.partitions[0].type_id,
+            "0fc63daf-8483-4772-8e79-3d69d8477de4"
+        );
+        assert_eq!(table.partitions[0].attributes, Some(1));
+
         delete_partition(&mut image, IMAGE_BYTES, SECTOR, 1, true).unwrap();
         assert!(present_table(&mut image).partitions.is_empty());
+    }
+
+    #[test]
+    fn cambia_tipo_gpt_y_rechaza_guids_invalidos() {
+        let mut image = empty_image();
+        convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Gpt).unwrap();
+        create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+
+        set_partition_id(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            1,
+            "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            false,
+        )
+        .unwrap();
+        let table = present_table(&mut image);
+        assert_eq!(table.partitions[0].type_name, "Linux Filesystem");
+        assert_eq!(
+            table.partitions[0].type_id,
+            "0fc63daf-8483-4772-8e79-3d69d8477de4"
+        );
+
+        for invalid in ["not-a-guid", "00000000-0000-0000-0000-000000000000"] {
+            let error =
+                set_partition_id(&mut image, IMAGE_BYTES, SECTOR, 1, invalid, false).unwrap_err();
+            assert!(matches!(error, Error::Message(_)));
+        }
+        let error = set_partition_id(
+            &mut image,
+            IMAGE_BYTES,
+            SECTOR,
+            99,
+            "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::PartitionNotFound(99)));
+    }
+
+    #[test]
+    fn activa_y_desactiva_una_primaria_mbr_de_forma_exclusiva() {
+        let mut image = empty_image();
+        convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Mbr).unwrap();
+        create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+
+        set_active(&mut image, IMAGE_BYTES, SECTOR, 1, true).unwrap();
+        let table = present_table(&mut image);
+        assert!(table.partitions[0].bootable);
+        assert!(!table.partitions[1].bootable);
+
+        set_active(&mut image, IMAGE_BYTES, SECTOR, 2, true).unwrap();
+        let table = present_table(&mut image);
+        assert!(!table.partitions[0].bootable);
+        assert!(table.partitions[1].bootable);
+
+        set_active(&mut image, IMAGE_BYTES, SECTOR, 1, true).unwrap();
+        set_active(&mut image, IMAGE_BYTES, SECTOR, 1, false).unwrap();
+        let table = present_table(&mut image);
+        assert!(table.partitions.iter().all(|partition| !partition.bootable));
+
+        let mut gpt = empty_image();
+        convert(&mut gpt, IMAGE_BYTES, SECTOR, Scheme::Gpt).unwrap();
+        create_primary(&mut gpt, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+        let error = set_active(&mut gpt, IMAGE_BYTES, SECTOR, 1, true).unwrap_err();
+        assert!(matches!(error, Error::Message(msg) if msg.contains("MBR")));
+    }
+
+    #[test]
+    fn cambia_tipos_mbr_de_primarias_y_logicas() {
+        let mut image = empty_image();
+        convert(&mut image, IMAGE_BYTES, SECTOR, Scheme::Mbr).unwrap();
+        create_primary(&mut image, IMAGE_BYTES, SECTOR, Some(MIB)).unwrap();
+
+        set_partition_id(&mut image, IMAGE_BYTES, SECTOR, 1, "0x0C", false).unwrap();
+        let table = present_table(&mut image);
+        assert_eq!(table.partitions[0].type_id, "0x0C");
+
+        let error = set_partition_id(&mut image, IMAGE_BYTES, SECTOR, 1, "EE", false).unwrap_err();
+        assert!(matches!(error, Error::Message(msg) if msg.contains("0xEE")));
+        let error = set_partition_id(&mut image, IMAGE_BYTES, SECTOR, 1, "0F", false).unwrap_err();
+        assert!(matches!(error, Error::Message(msg) if msg.contains("extended")));
+        let error = set_partition_id(&mut image, IMAGE_BYTES, SECTOR, 1, "xyz", false).unwrap_err();
+        assert!(matches!(error, Error::Message(msg) if msg.contains("Invalid MBR")));
+    }
+
+    #[test]
+    fn formatea_fat32_en_una_particion_existente() {
+        let bytes = 40 * MIB;
+        let mut image = Cursor::new(vec![0u8; bytes as usize]);
+        convert(&mut image, bytes, SECTOR, Scheme::Gpt).unwrap();
+        let partition = create_primary(&mut image, bytes, SECTOR, Some(36 * MIB)).unwrap();
+        format_partition(
+            &mut image,
+            bytes,
+            SECTOR,
+            partition.number,
+            FileSystem::Fat32,
+            Some("Data"),
+            true,
+        )
+        .unwrap();
+
+        let raw = image.get_ref();
+        let start = partition.offset_bytes as usize;
+        assert_eq!(&raw[start + 510..start + 512], &[0x55, 0xAA]);
+        assert_eq!(&raw[start + 71..start + 82], b"DATA       ");
+        assert_eq!(&raw[start + 82..start + 90], b"FAT32   ");
+
+        let error = format_partition(&mut image, bytes, SECTOR, 99, FileSystem::Fat32, None, true)
+            .unwrap_err();
+        assert!(matches!(error, Error::PartitionNotFound(99)));
     }
 
     #[test]
