@@ -1,20 +1,27 @@
 //! Backend para discos reales de Linux (incluido WSL2) usando `/sys/block`.
 //!
-//! La enumeración es de solo lectura:
+//! La enumeración lee sysfs:
 //! - El tamaño se toma de `/sys/block/<nombre>/size`, que el kernel expresa
 //!   siempre en sectores de 512 bytes.
 //! - El tamaño de sector lógico se lee de `queue/logical_block_size`.
 //! - Metadatos como modelo, extraíble y solo lectura salen de sysfs.
-//! - Las particiones se leen abriendo `/dev/<nombre>` en solo lectura; si no
-//!   hay permisos, el disco se lista igual y la tabla queda "Unavailable".
+//! - Las particiones se leen abriendo `/dev/<nombre>`; si no hay permisos, el
+//!   disco se lista igual y la tabla queda "Unavailable".
+//! - Las operaciones de escritura abren `/dev/<nombre>` en lectura/escritura,
+//!   sincronizan los datos y piden al kernel releer la tabla (`BLKRRPART`).
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, ensure_writable};
 use crate::error::{Error, Result};
-use crate::model::{BusKind, DiskInfo, TableState};
+use crate::model::{BusKind, DiskInfo, Partition, Scheme, TableState};
+use crate::ops;
 use crate::partition::read_partition_table;
+
+// `BLKRRPART` es _IO(0x12, 0x5F): sin argumentos, pide releer la tabla.
+nix::ioctl_none!(blkrrpart, 0x12, 95);
 
 /// Backend que enumera los discos de bloque del sistema.
 #[derive(Debug)]
@@ -91,6 +98,30 @@ impl LinuxBackend {
             table,
         })
     }
+
+    /// Abre el dispositivo en lectura/escritura, ejecuta la operación y pide
+    /// al kernel que relea la tabla. El ioctl es best-effort: si el disco está
+    /// en uso puede fallar, pero los bytes ya quedaron escritos y sincronizados.
+    fn with_writable<T>(
+        &self,
+        disk: &DiskInfo,
+        operation: impl FnOnce(&mut File) -> Result<T>,
+    ) -> Result<T> {
+        ensure_writable(disk)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disk.path)
+            .map_err(|error| {
+                Error::Message(format!("cannot open {} for writing: {error}", disk.path))
+            })?;
+        let result = operation(&mut file)?;
+        file.sync_all()?;
+        // SAFETY: el descriptor pertenece a un archivo abierto y BLKRRPART no
+        // usa puntero de datos; solo se ignora el resultado si el kernel lo niega.
+        let _ = unsafe { blkrrpart(file.as_raw_fd()) };
+        Ok(result)
+    }
 }
 
 impl Backend for LinuxBackend {
@@ -109,10 +140,43 @@ impl Backend for LinuxBackend {
         }
         Ok(disks)
     }
+
+    fn clean_disk(&self, disk: &DiskInfo, all: bool) -> Result<()> {
+        self.with_writable(disk, |file| ops::clean(file, disk.size_bytes, all))
+    }
+
+    fn convert_disk(&self, disk: &DiskInfo, scheme: Scheme) -> Result<()> {
+        self.with_writable(disk, |file| {
+            ops::convert(file, disk.size_bytes, disk.sector_size, scheme)
+        })
+    }
+
+    fn create_primary(&self, disk: &DiskInfo, size_bytes: Option<u64>) -> Result<Partition> {
+        self.with_writable(disk, |file| {
+            ops::create_primary(file, disk.size_bytes, disk.sector_size, size_bytes)
+        })
+    }
+
+    fn delete_partition(
+        &self,
+        disk: &DiskInfo,
+        number: u32,
+        override_protection: bool,
+    ) -> Result<()> {
+        self.with_writable(disk, |file| {
+            ops::delete_partition(
+                file,
+                disk.size_bytes,
+                disk.sector_size,
+                number,
+                override_protection,
+            )
+        })
+    }
 }
 
-/// Devuelve `true` si el usuario efectivo es root (necesario para leer
-/// dispositivos de bloque reales).
+/// Devuelve `true` si el usuario efectivo es root (necesario para leer y
+/// escribir dispositivos de bloque reales).
 pub fn is_root() -> bool {
     nix::unistd::geteuid().is_root()
 }
