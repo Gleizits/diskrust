@@ -6,7 +6,7 @@
 //! distinción de mayúsculas/minúsculas y argumentos separados por espacios.
 
 use crate::error::{Error, Result};
-use crate::model::{FileSystem, Scheme};
+use crate::model::{FileSystem, PartitionKind, Scheme};
 use crate::size::parse_size;
 
 /// Comando ya interpretado.
@@ -20,6 +20,7 @@ pub enum Command {
     },
     Convert(Scheme),
     CreatePartition {
+        kind: PartitionKind,
         size_bytes: Option<u64>,
     },
     DeletePartition {
@@ -196,20 +197,29 @@ fn parse_convert(tokens: &[&str]) -> Result<Command> {
 }
 
 fn parse_create(tokens: &[&str]) -> Result<Command> {
-    if tokens.len() < 3
-        || !tokens[1].eq_ignore_ascii_case("partition")
-        || !tokens[2].eq_ignore_ascii_case("primary")
-    {
-        return Err(usage("Usage: create partition primary [size=<n>]"));
+    const USAGE: &str = "Usage: create partition primary|extended|logical [size=<n>]";
+    if tokens.len() < 3 || !tokens[1].eq_ignore_ascii_case("partition") {
+        return Err(usage(USAGE));
     }
+
+    let kind = match tokens[2].to_ascii_lowercase().as_str() {
+        "primary" => PartitionKind::Primary,
+        "extended" => PartitionKind::Extended,
+        "logical" => PartitionKind::Logical,
+        other => {
+            return Err(usage(&format!(
+                "Invalid partition type '{other}'. Usage: create partition primary|extended|logical [size=<n>]"
+            )));
+        }
+    };
 
     let mut size_bytes = None;
     for token in &tokens[3..] {
         let Some((key, value)) = token.split_once('=') else {
-            return Err(usage("Usage: create partition primary [size=<n>]"));
+            return Err(usage(USAGE));
         };
         if !key.eq_ignore_ascii_case("size") || value.is_empty() {
-            return Err(usage("Usage: create partition primary [size=<n>]"));
+            return Err(usage(USAGE));
         }
         if size_bytes.is_some() {
             return Err(usage("The size option was specified more than once."));
@@ -217,7 +227,7 @@ fn parse_create(tokens: &[&str]) -> Result<Command> {
         size_bytes = Some(parse_size(value)?);
     }
 
-    Ok(Command::CreatePartition { size_bytes })
+    Ok(Command::CreatePartition { kind, size_bytes })
 }
 
 fn parse_delete(tokens: &[&str]) -> Result<Command> {
@@ -387,12 +397,30 @@ mod tests {
         );
         assert_eq!(
             parse("create partition primary").unwrap(),
-            Some(Command::CreatePartition { size_bytes: None })
+            Some(Command::CreatePartition {
+                kind: PartitionKind::Primary,
+                size_bytes: None
+            })
         );
         assert_eq!(
             parse("create partition primary size=16MB").unwrap(),
             Some(Command::CreatePartition {
+                kind: PartitionKind::Primary,
                 size_bytes: Some(16 * 1024 * 1024)
+            })
+        );
+        assert_eq!(
+            parse("CREATE PARTITION EXTENDED size=8MB").unwrap(),
+            Some(Command::CreatePartition {
+                kind: PartitionKind::Extended,
+                size_bytes: Some(8 * 1024 * 1024)
+            })
+        );
+        assert_eq!(
+            parse("create partition logical").unwrap(),
+            Some(Command::CreatePartition {
+                kind: PartitionKind::Logical,
+                size_bytes: None
             })
         );
         assert_eq!(
@@ -465,7 +493,7 @@ mod tests {
         assert!(matches!(parse("convert fat32"), Err(Error::Usage(_))));
         assert!(matches!(parse("create partition"), Err(Error::Usage(_))));
         assert!(matches!(
-            parse("create partition logical"),
+            parse("create partition bogus"),
             Err(Error::Usage(_))
         ));
         assert!(matches!(
@@ -473,11 +501,11 @@ mod tests {
             Err(Error::Usage(_))
         ));
         assert!(matches!(
-            parse("create partition primary size=1MB size=2MB"),
+            parse("create partition logical size=1MB size=2MB"),
             Err(Error::Usage(_))
         ));
         assert!(matches!(
-            parse("create partition primary offset=1MB"),
+            parse("create partition extended offset=1MB"),
             Err(Error::Usage(_))
         ));
         assert!(matches!(parse("delete"), Err(Error::Usage(_))));
