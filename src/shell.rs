@@ -11,7 +11,7 @@ use crate::backend::Backend;
 use crate::command::{self, Command, DetailTarget, ListTarget, SelectTarget};
 use crate::error::{Error, Result};
 use crate::format::{Align, Table, format_size};
-use crate::model::{DiskInfo, Partition, Scheme, TableState};
+use crate::model::{DiskInfo, FileSystem, Partition, Scheme, TableState};
 
 /// Resultado de ejecutar una línea: seguir con el bucle o terminarlo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +115,17 @@ impl<W: Write> Shell<W> {
             Command::DeletePartition {
                 override_protection,
             } => self.delete_partition(override_protection)?,
+            Command::Format {
+                filesystem,
+                label,
+                quick,
+            } => self.format_partition(filesystem, label.as_deref(), quick)?,
+            Command::Active => self.set_active(true)?,
+            Command::Inactive => self.set_active(false)?,
+            Command::SetId {
+                id,
+                override_protection,
+            } => self.set_partition_id(&id, override_protection)?,
             Command::Rescan => self.rescan()?,
             Command::Help(topic) => self.show_help(topic.as_deref())?,
             Command::Exit => return Ok(Flow::Exit),
@@ -398,6 +409,54 @@ impl<W: Write> Shell<W> {
         Ok(())
     }
 
+    fn format_partition(
+        &mut self,
+        filesystem: FileSystem,
+        label: Option<&str>,
+        quick: bool,
+    ) -> Result<()> {
+        let number = self.selected_partition.ok_or(Error::NoPartitionSelected)?;
+        let disk = self.selected_disk_info()?;
+        self.backend
+            .format_partition(&disk, number, filesystem, label, quick)?;
+        writeln!(self.out)?;
+        writeln!(
+            self.out,
+            "DiskPart successfully formatted the volume as {}.",
+            filesystem.label()
+        )?;
+        Ok(())
+    }
+
+    fn set_active(&mut self, active: bool) -> Result<()> {
+        let number = self.selected_partition.ok_or(Error::NoPartitionSelected)?;
+        let disk = self.selected_disk_info()?;
+        self.backend.set_active(&disk, number, active)?;
+        writeln!(self.out)?;
+        if active {
+            writeln!(self.out, "DiskPart marked the current partition as active.")?;
+        } else {
+            writeln!(
+                self.out,
+                "DiskPart marked the current partition as inactive."
+            )?;
+        }
+        Ok(())
+    }
+
+    fn set_partition_id(&mut self, id: &str, override_protection: bool) -> Result<()> {
+        let number = self.selected_partition.ok_or(Error::NoPartitionSelected)?;
+        let disk = self.selected_disk_info()?;
+        self.backend
+            .set_partition_id(&disk, number, id, override_protection)?;
+        writeln!(self.out)?;
+        writeln!(
+            self.out,
+            "DiskPart successfully changed the partition type."
+        )?;
+        Ok(())
+    }
+
     fn rescan(&mut self) -> Result<()> {
         let disks = self.backend.list_disks()?;
 
@@ -486,6 +545,12 @@ The following commands are available:
                         Creates a primary partition on the selected disk.
   delete partition [override]
                         Deletes the selected partition.
+  format fs=fat32 [label=<label>] [quick]
+                        Formats the selected partition as FAT32.
+  active                Marks the selected MBR primary partition active.
+  inactive              Marks the selected MBR primary partition inactive.
+  set id=<id> [override]
+                        Changes the selected partition's type identifier.
   rescan                Re-reads the disk and partition information.
   help [command]        Shows this help or help for a command.
   exit                  Exits DiskRust.";
@@ -512,6 +577,18 @@ fn help_for(topic: &str) -> Option<&'static str> {
         }
         "delete" => {
             "delete partition [override]\n    Deletes the selected partition.\n    Use override to delete a protected GPT partition."
+        }
+        "format" => {
+            "format fs=fat32 [label=<label>] [quick]\n    Formats the selected partition with a new FAT32 file system.\n    label is optional (up to 11 ASCII characters).\n    quick resets only the FAT32 metadata; without it the whole partition is zeroed first."
+        }
+        "active" => {
+            "active\n    Marks the selected primary partition on an MBR disk as active (bootable).\n    Any other active primary partition is marked inactive."
+        }
+        "inactive" => {
+            "inactive\n    Marks the selected primary partition on an MBR disk as inactive."
+        }
+        "set" => {
+            "set id=<id> [override]\n    Changes the selected partition's type identifier.\n    On GPT, id is a partition type GUID; on MBR it is a one- or two-digit hexadecimal code.\n    Use override to change a protected GPT partition."
         }
         "rescan" => "rescan\n    Re-reads the disk and partition information.",
         "help" | "?" => "help [command]\n    Shows this help or help for a command.",
@@ -638,6 +715,86 @@ mod tests {
                 .ok_or(Error::PartitionNotFound(number))?;
             let removed = table.partitions.remove(index);
             table.free_bytes = table.free_bytes.saturating_add(removed.size_bytes);
+            Ok(())
+        }
+
+        fn format_partition(
+            &self,
+            disk: &DiskInfo,
+            number: u32,
+            _filesystem: FileSystem,
+            _label: Option<&str>,
+            _quick: bool,
+        ) -> Result<()> {
+            let disks = self.disks.borrow();
+            let target = disks
+                .iter()
+                .find(|candidate| candidate.id == disk.id)
+                .ok_or(Error::DiskNotFound(disk.id))?;
+            let table = match &target.table {
+                TableState::Present(table) => table,
+                _ => return Err(Error::PartitionNotFound(number)),
+            };
+            if !table
+                .partitions
+                .iter()
+                .any(|partition| partition.number == number)
+            {
+                return Err(Error::PartitionNotFound(number));
+            }
+            Ok(())
+        }
+
+        fn set_active(&self, disk: &DiskInfo, number: u32, active: bool) -> Result<()> {
+            let mut disks = self.disks.borrow_mut();
+            let target = disks
+                .iter_mut()
+                .find(|candidate| candidate.id == disk.id)
+                .ok_or(Error::DiskNotFound(disk.id))?;
+            let table = match &mut target.table {
+                TableState::Present(table) => table,
+                _ => return Err(Error::PartitionNotFound(number)),
+            };
+            if !table
+                .partitions
+                .iter()
+                .any(|partition| partition.number == number)
+            {
+                return Err(Error::PartitionNotFound(number));
+            }
+            for partition in &mut table.partitions {
+                if active {
+                    partition.bootable = partition.number == number;
+                } else if partition.number == number {
+                    partition.bootable = false;
+                }
+            }
+            Ok(())
+        }
+
+        fn set_partition_id(
+            &self,
+            disk: &DiskInfo,
+            number: u32,
+            id: &str,
+            _override_protection: bool,
+        ) -> Result<()> {
+            let mut disks = self.disks.borrow_mut();
+            let target = disks
+                .iter_mut()
+                .find(|candidate| candidate.id == disk.id)
+                .ok_or(Error::DiskNotFound(disk.id))?;
+            let table = match &mut target.table {
+                TableState::Present(table) => table,
+                _ => return Err(Error::PartitionNotFound(number)),
+            };
+            let partition = table
+                .partitions
+                .iter_mut()
+                .find(|partition| partition.number == number)
+                .ok_or(Error::PartitionNotFound(number))?;
+            partition.type_id = id.to_string();
+            partition.type_name = id.to_string();
             Ok(())
         }
     }
@@ -871,12 +1028,20 @@ mod tests {
 
     #[test]
     fn operaciones_de_escritura_requieren_seleccion() {
-        for command in ["clean", "convert gpt", "create partition primary"] {
+        for command in [
+            "clean",
+            "convert gpt",
+            "create partition primary",
+            "format fs=fat32",
+            "active",
+            "inactive",
+            "set id=0x07",
+        ] {
             let (_, result) = shell_with_input(&format!("{command}\n"));
             assert!(matches!(
                 result,
                 Err(Error::Script { line: 1, error })
-                    if matches!(*error, Error::NoDiskSelected)
+                    if matches!(*error, Error::NoPartitionSelected | Error::NoDiskSelected)
             ));
         }
 
@@ -889,6 +1054,30 @@ mod tests {
     }
 
     #[test]
+    fn format_active_set_id_y_ayuda_funcionan() {
+        let (output, result) = shell_with_input(
+            "select disk 0\n\
+             select partition 2\n\
+             format fs=fat32 label=Data quick\n\
+             active\n\
+             inactive\n\
+             set id=0fc63daf-8483-4772-8e79-3d69d8477de4 override\n\
+             help format\n\
+             help active\n\
+             help inactive\n\
+             help set\n",
+        );
+        result.unwrap();
+        assert!(output.contains("DiskPart successfully formatted the volume as FAT32."));
+        assert!(output.contains("DiskPart marked the current partition as active."));
+        assert!(output.contains("DiskPart marked the current partition as inactive."));
+        assert!(output.contains("DiskPart successfully changed the partition type."));
+        assert!(output.contains("format fs=fat32 [label=<label>] [quick]"));
+        assert!(output.contains("Marks the selected primary partition on an MBR disk as active"));
+        assert!(output.contains("Changes the selected partition's type identifier."));
+    }
+
+    #[test]
     fn help_incluye_los_comandos_de_escritura() {
         let (output, result) = shell_with_input("help\nhelp create\nhelp delete\n");
         result.unwrap();
@@ -896,5 +1085,8 @@ mod tests {
         assert!(output.contains("convert gpt|mbr"));
         assert!(output.contains("create partition primary [size=<n>]"));
         assert!(output.contains("delete partition [override]"));
+        assert!(output.contains("format fs=fat32"));
+        assert!(output.contains("active"));
+        assert!(output.contains("set id=<id>"));
     }
 }
