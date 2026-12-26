@@ -567,7 +567,7 @@ fn decode_utf16_name(bytes: &[u8]) -> Option<String> {
 
 /// Nombres legibles para los GUID de tipo más comunes. La clave es el GUID en
 /// minúsculas con guiones (formato de `Uuid::to_string`).
-fn gpt_type_name(guid: &str) -> &'static str {
+pub(crate) fn gpt_type_name(guid: &str) -> &'static str {
     match guid {
         "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" => "EFI System",
         "21686148-6449-6e6f-744e-656564454649" => "BIOS Boot",
