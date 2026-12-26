@@ -8,7 +8,7 @@
 pub mod gpt;
 pub mod mbr;
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::error::{Error, Result};
 use crate::model::TableState;
@@ -28,11 +28,7 @@ pub fn read_partition_table<R: Read + Seek>(
     total_size: u64,
     sector_size: u32,
 ) -> Result<TableState> {
-    if (sector_size as usize) < MBR_BYTES || !sector_size.is_power_of_two() {
-        return Err(Error::Message(format!(
-            "unsupported sector size: {sector_size} bytes"
-        )));
-    }
+    validate_sector_size(sector_size)?;
 
     let sector = u64::from(sector_size);
     if total_size < sector {
@@ -78,6 +74,95 @@ pub(crate) fn read_at<R: Read + Seek>(
 ) -> std::io::Result<()> {
     reader.seek(SeekFrom::Start(offset))?;
     reader.read_exact(buffer)
+}
+
+/// Escribe exactamente `data` en `offset` sin depender de la posición previa.
+pub(crate) fn write_at<R: Write + Seek>(
+    writer: &mut R,
+    offset: u64,
+    data: &[u8],
+) -> std::io::Result<()> {
+    writer.seek(SeekFrom::Start(offset))?;
+    writer.write_all(data)
+}
+
+/// Comprueba que el tamaño de sector lógico sea potencia de dos y al menos
+/// 512 bytes, que es lo mínimo que exige un MBR.
+pub(crate) fn validate_sector_size(sector_size: u32) -> Result<()> {
+    if (sector_size as usize) < MBR_BYTES || !sector_size.is_power_of_two() {
+        return Err(Error::Message(format!(
+            "unsupported sector size: {sector_size} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Busca el primer hueco libre alineado dentro de `[region_start, region_end)`.
+///
+/// `reservations` son rangos `[inicio, fin)` en LBAs ya ocupados. Si
+/// `size_bytes` es `None` se toma todo el hueco alineado disponible. Devuelve
+/// `(start_lba, sectores)` o `None` si no hay espacio suficiente.
+pub(crate) fn find_free_gap(
+    reservations: &[(u64, u64)],
+    region_start: u64,
+    region_end: u64,
+    align_lba: u64,
+    sector_size: u32,
+    size_bytes: Option<u64>,
+) -> Result<Option<(u64, u64)>> {
+    let sector = u64::from(sector_size);
+    let requested_sectors = size_bytes.map(|bytes| bytes.div_ceil(sector).max(1));
+
+    let mut ranges: Vec<(u64, u64)> = reservations
+        .iter()
+        .filter_map(|(start, end)| {
+            let start = (*start).max(region_start);
+            let end = (*end).min(region_end);
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    ranges.sort_unstable();
+
+    let mut cursor = region_start;
+    for (start, end) in ranges {
+        if cursor < start
+            && let Some(found) = try_gap(cursor, start, align_lba, requested_sectors)?
+        {
+            return Ok(Some(found));
+        }
+        cursor = cursor.max(end);
+        if cursor >= region_end {
+            return Ok(None);
+        }
+    }
+
+    if cursor < region_end
+        && let Some(found) = try_gap(cursor, region_end, align_lba, requested_sectors)?
+    {
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
+fn try_gap(
+    gap_start: u64,
+    gap_end: u64,
+    align_lba: u64,
+    requested_sectors: Option<u64>,
+) -> Result<Option<(u64, u64)>> {
+    let aligned = gap_start
+        .div_ceil(align_lba)
+        .checked_mul(align_lba)
+        .ok_or_else(|| Error::Message("partition alignment overflows".to_string()))?;
+    if aligned >= gap_end {
+        return Ok(None);
+    }
+    let available = gap_end - aligned;
+    let sectors = requested_sectors.unwrap_or(available);
+    if sectors == 0 || sectors > available || sectors > u64::from(u32::MAX) {
+        return Ok(None);
+    }
+    Ok(Some((aligned, sectors)))
 }
 
 #[cfg(test)]
