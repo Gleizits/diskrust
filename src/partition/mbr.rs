@@ -20,6 +20,8 @@ const MAX_LOGICAL_PARTITIONS: usize = 128;
 const EXTENDED_TYPES: [u8; 3] = [0x05, 0x0F, 0x85];
 /// Tipo por defecto para una partición primaria nueva (NTFS/exFAT/HPFS).
 const DEFAULT_PRIMARY_TYPE: u8 = 0x07;
+/// Tipo por defecto para un contenedor extendido nuevo (extendido LBA).
+const DEFAULT_EXTENDED_TYPE: u8 = 0x0F;
 /// Tipo usado por DiskRust al encadenar EBRs.
 const EBR_LINK_TYPE: u8 = 0x05;
 /// Alineación habitual de particiones: 1 MiB.
@@ -541,6 +543,448 @@ pub(crate) fn create_primary<R: Read + Write + Seek>(
     })
 }
 
+/// Crea un contenedor extendido MBR en el primer hueco libre alineado.
+///
+/// Solo puede existir un contenedor extendido por disco. Se inicializa un EBR
+/// vacío y válido al inicio del contenedor para que la tabla siga siendo
+/// legible antes de crear particiones lógicas.
+pub(crate) fn create_extended<R: Read + Write + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    sector_size: u32,
+    table: &PartitionTable,
+    size_bytes: Option<u64>,
+) -> Result<Partition> {
+    validate_sector_size(sector_size)?;
+    let sector = u64::from(sector_size);
+    let total_lbas = total_size / sector;
+    if total_lbas == 0 {
+        return Err(Error::Message(
+            "disk is too small for an MBR layout".to_string(),
+        ));
+    }
+    if size_bytes == Some(0) {
+        return Err(Error::Usage(
+            "Partition size must be greater than zero.".to_string(),
+        ));
+    }
+    if table.partitions.iter().any(|partition| partition.container) {
+        return Err(Error::Message(
+            "The disk already has an extended partition.".to_string(),
+        ));
+    }
+
+    let mut occupied = [false; 4];
+    let mut reservations = Vec::new();
+    for partition in &table.partitions {
+        if partition.number >= 1 && partition.number <= 4 {
+            occupied[(partition.number - 1) as usize] = true;
+        }
+        if !partition.logical {
+            let start = partition.offset_bytes / sector;
+            let sectors = partition.size_bytes / sector;
+            reservations.push((start, start.saturating_add(sectors)));
+        }
+    }
+    let Some(slot) = occupied.iter().position(|used| !used) else {
+        return Err(Error::Message(
+            "The disk already has the maximum of 4 primary partitions.".to_string(),
+        ));
+    };
+
+    let region_start = 1;
+    let region_end = total_lbas.min(1u64 << 32);
+    let align_lba = choose_alignment(region_start, region_end, sector_size);
+    let (start_lba, sectors) = find_free_gap(
+        &reservations,
+        region_start,
+        region_end,
+        align_lba,
+        sector_size,
+        size_bytes,
+    )?
+    .ok_or_else(|| {
+        Error::Message(
+            "There is not enough free space on the selected disk to create a partition."
+                .to_string(),
+        )
+    })?;
+
+    let last_lba = start_lba + sectors - 1;
+    let mut boot = read_lba(reader, 0, sector_size)?;
+    let slot_offset = 446 + slot * 16;
+    let entry = &mut boot[slot_offset..slot_offset + 16];
+    entry.fill(0);
+    entry[0] = 0x00;
+    write_chs(&mut entry[1..4], start_lba);
+    entry[4] = DEFAULT_EXTENDED_TYPE;
+    write_chs(&mut entry[5..8], last_lba);
+    entry[8..12].copy_from_slice(&(start_lba as u32).to_le_bytes());
+    entry[12..16].copy_from_slice(&(sectors as u32).to_le_bytes());
+    write_at(reader, 0, &boot)?;
+
+    // EBR inicial vacío para que la cadena de lógicas sea válida de inmediato.
+    let mut ebr = vec![0u8; sector_size as usize];
+    ebr[510] = 0x55;
+    ebr[511] = 0xAA;
+    write_at(reader, start_lba * sector, &ebr)?;
+
+    Ok(Partition {
+        number: (slot + 1) as u32,
+        type_name: "Extended".to_string(),
+        type_id: format!("0x{DEFAULT_EXTENDED_TYPE:02X}"),
+        size_bytes: sectors * sector,
+        offset_bytes: start_lba * sector,
+        bootable: false,
+        name: None,
+        unique_id: None,
+        attributes: None,
+        logical: false,
+        container: true,
+    })
+}
+
+/// Crea una partición lógica dentro del contenedor extendido MBR.
+///
+/// Los datos se alinean cuando el hueco lo permite y cada lógica tiene su EBR
+/// propio en la cadena. La primera lógica reutiliza el EBR vacío del inicio
+/// del contenedor. Devuelve la partición con numeración desde 5.
+pub(crate) fn create_logical<R: Read + Write + Seek>(
+    reader: &mut R,
+    total_size: u64,
+    sector_size: u32,
+    table: &PartitionTable,
+    size_bytes: Option<u64>,
+) -> Result<Partition> {
+    validate_sector_size(sector_size)?;
+    let sector = u64::from(sector_size);
+    let total_lbas = total_size / sector;
+    if total_lbas == 0 {
+        return Err(Error::Message(
+            "disk is too small for an MBR layout".to_string(),
+        ));
+    }
+    if size_bytes == Some(0) {
+        return Err(Error::Usage(
+            "Partition size must be greater than zero.".to_string(),
+        ));
+    }
+    let extended = table
+        .partitions
+        .iter()
+        .find(|partition| partition.container)
+        .ok_or_else(|| {
+            Error::Message(
+                "The disk does not have an extended partition. Create an extended partition first."
+                    .to_string(),
+            )
+        })?;
+    let extended_lba = extended.offset_bytes / sector;
+    let extended_sectors = extended.size_bytes / sector;
+    let extended_end = extended_lba
+        .checked_add(extended_sectors)
+        .ok_or_else(|| Error::InvalidPartitionTable("extended partition overflows".to_string()))?;
+    if extended_end > total_lbas {
+        return Err(Error::InvalidPartitionTable(
+            "extended partition extends past the end of the disk".to_string(),
+        ));
+    }
+
+    let slots = read_ebr_slots(reader, total_lbas, sector_size, extended_lba)?;
+    let mut reservations = Vec::new();
+    for slot in &slots {
+        reservations.push((slot.ebr_lba, slot.ebr_lba.saturating_add(1)));
+        if let Some(logical) = slot.logical {
+            reservations.push((
+                logical.start_lba,
+                logical.start_lba.saturating_add(logical.sectors),
+            ));
+        }
+    }
+
+    let align_lba = choose_alignment(extended_lba, extended_end, sector_size);
+    let requested_sectors = size_bytes.map(|bytes| bytes.div_ceil(sector).max(1));
+
+    let reuse_empty_ebr =
+        slots.len() == 1 && slots[0].ebr_lba == extended_lba && slots[0].logical.is_none();
+
+    let (number, data_start, data_sectors) = if reuse_empty_ebr {
+        let (data_start, data_sectors) = find_aligned_data_gap(
+            &reservations,
+            extended_lba,
+            extended_end,
+            align_lba,
+            requested_sectors,
+        )?
+        .ok_or_else(not_enough_space_error)?;
+        let relative_start = data_start.checked_sub(extended_lba).ok_or_else(|| {
+            Error::InvalidPartitionTable("logical partition precedes its EBR".to_string())
+        })?;
+        check_ebr_fields(relative_start, data_sectors)?;
+        write_ebr(
+            reader,
+            sector_size,
+            sector,
+            extended_lba,
+            EbrEntry {
+                relative_start,
+                data_start,
+                sectors: data_sectors,
+            },
+        )?;
+        (5, data_start, data_sectors)
+    } else {
+        let (ebr_lba, data_start, data_sectors) = find_logical_gap(
+            &reservations,
+            extended_lba,
+            extended_end,
+            align_lba,
+            requested_sectors,
+        )?
+        .ok_or_else(not_enough_space_error)?;
+        let relative_start = data_start.checked_sub(ebr_lba).ok_or_else(|| {
+            Error::InvalidPartitionTable("logical partition precedes its EBR".to_string())
+        })?;
+        let relative_link = ebr_lba.checked_sub(extended_lba).ok_or_else(|| {
+            Error::InvalidPartitionTable("new EBR lies before the extended partition".to_string())
+        })?;
+        check_ebr_fields(relative_start, data_sectors)?;
+        if relative_link == 0 || relative_link > u64::from(u32::MAX) {
+            return Err(Error::InvalidPartitionTable(
+                "new EBR relative offset does not fit in an EBR entry".to_string(),
+            ));
+        }
+
+        // Primero se escribe el EBR nuevo y luego se enlaza desde el último;
+        // así un fallo intermedio deja la cadena anterior intacta.
+        write_ebr(
+            reader,
+            sector_size,
+            sector,
+            ebr_lba,
+            EbrEntry {
+                relative_start,
+                data_start,
+                sectors: data_sectors,
+            },
+        )?;
+
+        let last = slots.last().ok_or_else(|| {
+            Error::InvalidPartitionTable("extended partition has no EBR".to_string())
+        })?;
+        let last_lba = last.ebr_lba;
+        let mut last_ebr = read_lba(reader, last_lba, sector_size)?;
+        let link = &mut last_ebr[462..478];
+        link.fill(0);
+        link[0] = 0x00;
+        write_chs(&mut link[1..4], ebr_lba);
+        link[4] = EBR_LINK_TYPE;
+        write_chs(&mut link[5..8], extended_end.saturating_sub(1));
+        link[8..12].copy_from_slice(&(relative_link as u32).to_le_bytes());
+        let next_sectors = extended_end
+            .saturating_sub(ebr_lba)
+            .min(u64::from(u32::MAX));
+        link[12..16].copy_from_slice(&(next_sectors as u32).to_le_bytes());
+        write_at(reader, last_lba * sector, &last_ebr)?;
+
+        let number = slots.iter().filter(|slot| slot.logical.is_some()).count() as u32 + 5;
+        (number, data_start, data_sectors)
+    };
+
+    Ok(Partition {
+        number,
+        type_name: "Logical".to_string(),
+        type_id: format!("0x{DEFAULT_PRIMARY_TYPE:02X}"),
+        size_bytes: data_sectors * sector,
+        offset_bytes: data_start * sector,
+        bootable: false,
+        name: None,
+        unique_id: None,
+        attributes: None,
+        logical: true,
+        container: false,
+    })
+}
+
+fn not_enough_space_error() -> Error {
+    Error::Message(
+        "There is not enough free space in the extended partition to create a logical partition."
+            .to_string(),
+    )
+}
+
+fn check_ebr_fields(relative_start: u64, sectors: u64) -> Result<()> {
+    if relative_start == 0 || relative_start > u64::from(u32::MAX) {
+        return Err(Error::InvalidPartitionTable(
+            "logical partition offset does not fit in an EBR entry".to_string(),
+        ));
+    }
+    if sectors == 0 || sectors > u64::from(u32::MAX) {
+        return Err(Error::InvalidPartitionTable(
+            "logical partition size does not fit in an EBR entry".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+struct EbrEntry {
+    relative_start: u64,
+    data_start: u64,
+    sectors: u64,
+}
+
+fn write_ebr<R: Write + Seek>(
+    reader: &mut R,
+    sector_size: u32,
+    sector: u64,
+    ebr_lba: u64,
+    entry: EbrEntry,
+) -> Result<()> {
+    let mut ebr = vec![0u8; sector_size as usize];
+    ebr[510] = 0x55;
+    ebr[511] = 0xAA;
+    let first = &mut ebr[446..462];
+    first[0] = 0x00;
+    write_chs(&mut first[1..4], entry.data_start);
+    first[4] = DEFAULT_PRIMARY_TYPE;
+    write_chs(
+        &mut first[5..8],
+        entry
+            .data_start
+            .saturating_add(entry.sectors)
+            .saturating_sub(1),
+    );
+    first[8..12].copy_from_slice(&(entry.relative_start as u32).to_le_bytes());
+    first[12..16].copy_from_slice(&(entry.sectors as u32).to_le_bytes());
+    write_at(reader, ebr_lba * sector, &ebr)?;
+    Ok(())
+}
+
+/// Reservas recortadas al rango indicado y ordenadas por inicio.
+fn clip_reservations(
+    reservations: &[(u64, u64)],
+    region_start: u64,
+    region_end: u64,
+) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = reservations
+        .iter()
+        .filter_map(|(start, end)| {
+            let start = (*start).max(region_start);
+            let end = (*end).min(region_end);
+            (start < end).then_some((start, end))
+        })
+        .collect();
+    ranges.sort_unstable();
+    ranges
+}
+
+/// Busca datos alineados en el primer hueco libre sin reservar EBR nuevo
+/// (se usa cuando la primera lógica reutiliza el EBR vacío del contenedor).
+fn find_aligned_data_gap(
+    reservations: &[(u64, u64)],
+    region_start: u64,
+    region_end: u64,
+    align_lba: u64,
+    requested_sectors: Option<u64>,
+) -> Result<Option<(u64, u64)>> {
+    let ranges = clip_reservations(reservations, region_start, region_end);
+    let mut cursor = region_start;
+    for (start, end) in ranges {
+        if cursor < start
+            && let Some(found) = try_aligned_gap(cursor, start, align_lba, requested_sectors)
+            && found.0 > region_start
+        {
+            return Ok(Some(found));
+        }
+        cursor = cursor.max(end);
+        if cursor >= region_end {
+            return Ok(None);
+        }
+    }
+    if cursor < region_end
+        && let Some(found) = try_aligned_gap(cursor, region_end, align_lba, requested_sectors)
+    {
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
+fn try_aligned_gap(
+    gap_start: u64,
+    gap_end: u64,
+    align_lba: u64,
+    requested_sectors: Option<u64>,
+) -> Option<(u64, u64)> {
+    let aligned = gap_start.div_ceil(align_lba).checked_mul(align_lba)?;
+    if aligned >= gap_end {
+        return None;
+    }
+    let available = gap_end - aligned;
+    let sectors = requested_sectors.unwrap_or(available);
+    if sectors == 0 || sectors > available || sectors > u64::from(u32::MAX) {
+        return None;
+    }
+    Some((aligned, sectors))
+}
+
+/// Busca un hueco que quepa un EBR y datos lógicos alineados. Si el hueco ya
+/// empieza alineado, el EBR ocupa su primer sector y los datos se alinean al
+/// siguiente límite; en caso contrario el EBR va justo antes de los datos.
+fn find_logical_gap(
+    reservations: &[(u64, u64)],
+    region_start: u64,
+    region_end: u64,
+    align_lba: u64,
+    requested_sectors: Option<u64>,
+) -> Result<Option<(u64, u64, u64)>> {
+    let ranges = clip_reservations(reservations, region_start, region_end);
+    let mut cursor = region_start;
+    for (start, end) in ranges {
+        if cursor < start
+            && let Some(found) = try_logical_gap(cursor, start, align_lba, requested_sectors)
+        {
+            return Ok(Some(found));
+        }
+        cursor = cursor.max(end);
+        if cursor >= region_end {
+            return Ok(None);
+        }
+    }
+    if cursor < region_end
+        && let Some(found) = try_logical_gap(cursor, region_end, align_lba, requested_sectors)
+    {
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
+fn try_logical_gap(
+    gap_start: u64,
+    gap_end: u64,
+    align_lba: u64,
+    requested_sectors: Option<u64>,
+) -> Option<(u64, u64, u64)> {
+    let aligned = gap_start.div_ceil(align_lba).checked_mul(align_lba)?;
+    let (ebr_lba, data_start) = if aligned > gap_start {
+        (aligned - 1, aligned)
+    } else {
+        let after = gap_start
+            .checked_add(1)?
+            .div_ceil(align_lba)
+            .checked_mul(align_lba)?;
+        (gap_start, after)
+    };
+    if data_start <= ebr_lba || data_start >= gap_end {
+        return None;
+    }
+    let available = gap_end - data_start;
+    let sectors = requested_sectors.unwrap_or(available);
+    if sectors == 0 || sectors > available || sectors > u64::from(u32::MAX) {
+        return None;
+    }
+    Some((ebr_lba, data_start, sectors))
+}
+
 /// Borra una partición MBR (primaria, contenedor extendido o lógica).
 ///
 /// - Primaria: se limpia su entrada en el MBR.
@@ -609,39 +1053,49 @@ fn delete_logical_partition<R: Read + Write + Seek>(
     let extended_end = extended_lba.saturating_add(extended_sectors);
     let slots = read_ebr_slots(reader, total_lbas, sector_size, extended_lba)?;
 
-    let mut logicals: Vec<LogicalData> = slots.iter().filter_map(|slot| slot.logical).collect();
+    // Se conserva cada lógica junto con el LBA de su EBR para no perder la
+    // posición física al renumerar la cadena.
+    let mut logicals: Vec<(u64, LogicalData)> = slots
+        .iter()
+        .filter_map(|slot| slot.logical.map(|logical| (slot.ebr_lba, logical)))
+        .collect();
     let target_index = number.checked_sub(5).map(|value| value as usize);
     let Some(index) = target_index.filter(|index| *index < logicals.len()) else {
         return Err(Error::PartitionNotFound(number));
     };
     logicals.remove(index);
 
-    let positions: Vec<u64> = slots.iter().map(|slot| slot.ebr_lba).collect();
+    let old_positions: Vec<u64> = slots.iter().map(|slot| slot.ebr_lba).collect();
     let zero = vec![0u8; sector_size as usize];
 
     if logicals.is_empty() {
         // Un contenedor extendido sin lógicas conserva un EBR válido y vacío
-        // para que el lector siga reconociendo la tabla como consistente.
-        let ebr_lba = *positions.first().ok_or_else(|| {
-            Error::InvalidPartitionTable("extended partition has no EBR".to_string())
-        })?;
-        let mut ebr = vec![0u8; sector_size as usize];
+        // en su inicio para que el lector siga reconociendo la tabla.
+        let mut ebr = zero.clone();
         ebr[510] = 0x55;
         ebr[511] = 0xAA;
-        write_at(reader, ebr_lba * sector, &ebr)?;
-        for leftover in &positions[1..] {
-            write_at(reader, leftover * sector, &zero)?;
+        write_at(reader, extended_lba * sector, &ebr)?;
+        for old in old_positions {
+            if old != extended_lba {
+                write_at(reader, old * sector, &zero)?;
+            }
         }
         return Ok(());
     }
 
-    if logicals.len() > positions.len() {
+    // La cadena reconstruida siempre empieza en el inicio del contenedor; las
+    // demás lógicas conservan su EBR actual.
+    let mut positions = Vec::with_capacity(logicals.len());
+    for (index, (old_ebr, _)) in logicals.iter().enumerate() {
+        positions.push(if index == 0 { extended_lba } else { *old_ebr });
+    }
+    if positions.iter().any(|position| *position < extended_lba) {
         return Err(Error::InvalidPartitionTable(
-            "inconsistent EBR chain".to_string(),
+            "cannot rebuild EBR chain: EBR lies before the extended partition".to_string(),
         ));
     }
 
-    for (index, logical) in logicals.iter().enumerate() {
+    for (index, (_, logical)) in logicals.iter().enumerate() {
         let ebr_lba = positions[index];
         if logical.start_lba <= ebr_lba {
             return Err(Error::InvalidPartitionTable(
@@ -696,8 +1150,10 @@ fn delete_logical_partition<R: Read + Write + Seek>(
         write_at(reader, ebr_lba * sector, &ebr)?;
     }
 
-    for leftover in &positions[logicals.len()..] {
-        write_at(reader, leftover * sector, &zero)?;
+    for old in old_positions {
+        if !positions.contains(&old) {
+            write_at(reader, old * sector, &zero)?;
+        }
     }
     Ok(())
 }
@@ -947,6 +1403,85 @@ mod tests {
             let start = lba * 512;
             assert!(bytes[start..start + 512].iter().all(|byte| *byte == 0));
         }
+    }
+
+    #[test]
+    fn crea_extendida_y_logicas_y_reconstruye_cadena_al_borrar() {
+        let mib = 1024 * 1024u64;
+        let total = 16 * mib;
+        let mut cursor = Cursor::new(vec![0u8; total as usize]);
+        format_mbr(&mut cursor, total, SECTOR).unwrap();
+
+        let table = table_from_cursor(&mut cursor);
+        create_primary(&mut cursor, total, SECTOR, &table, Some(mib)).unwrap();
+        let table = table_from_cursor(&mut cursor);
+        let extended = create_extended(&mut cursor, total, SECTOR, &table, Some(8 * mib)).unwrap();
+        assert_eq!(extended.number, 2);
+        assert_eq!(extended.type_name, "Extended");
+        assert_eq!(extended.type_id, "0x0F");
+        assert!(extended.container);
+        assert_eq!(extended.offset_bytes, 2 * mib);
+        assert_eq!(extended.size_bytes, 8 * mib);
+
+        let table = table_from_cursor(&mut cursor);
+        let first = create_logical(&mut cursor, total, SECTOR, &table, Some(2 * mib)).unwrap();
+        assert_eq!(first.number, 5);
+        assert_eq!(first.offset_bytes, 3 * mib);
+        assert_eq!(first.size_bytes, 2 * mib);
+
+        let table = table_from_cursor(&mut cursor);
+        let second = create_logical(&mut cursor, total, SECTOR, &table, Some(mib)).unwrap();
+        assert_eq!(second.number, 6);
+        assert_eq!(second.offset_bytes, 6 * mib);
+        assert_eq!(second.size_bytes, mib);
+
+        let table = table_from_cursor(&mut cursor);
+        let logicals: Vec<_> = table
+            .partitions
+            .iter()
+            .filter(|partition| partition.logical)
+            .collect();
+        assert_eq!(logicals.len(), 2);
+        assert_eq!(logicals[0].number, 5);
+        assert_eq!(logicals[0].offset_bytes, 3 * mib);
+        assert_eq!(logicals[1].number, 6);
+        assert_eq!(logicals[1].offset_bytes, 6 * mib);
+
+        // Al borrar la primera lógica, la segunda ocupa el EBR inicial y se
+        // renumera a 5 conservando su posición de datos.
+        delete_partition(&mut cursor, total, SECTOR, &table, 5).unwrap();
+        let table = table_from_cursor(&mut cursor);
+        let logicals: Vec<_> = table
+            .partitions
+            .iter()
+            .filter(|partition| partition.logical)
+            .collect();
+        assert_eq!(logicals.len(), 1);
+        assert_eq!(logicals[0].number, 5);
+        assert_eq!(logicals[0].offset_bytes, 6 * mib);
+        assert_eq!(logicals[0].size_bytes, mib);
+
+        let slots = read_ebr_slots(
+            &mut cursor,
+            total / u64::from(SECTOR),
+            SECTOR,
+            2 * mib / 512,
+        )
+        .unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].ebr_lba, 2 * mib / 512);
+
+        delete_partition(&mut cursor, total, SECTOR, &table, 5).unwrap();
+        let table = table_from_cursor(&mut cursor);
+        assert_eq!(table.partitions.len(), 2);
+        assert!(table.partitions.iter().all(|partition| !partition.logical));
+        assert!(table.partitions.iter().any(|partition| partition.container));
+
+        // El contenedor vacío vuelve a aceptar lógicas.
+        let table = table_from_cursor(&mut cursor);
+        let third = create_logical(&mut cursor, total, SECTOR, &table, Some(mib)).unwrap();
+        assert_eq!(third.number, 5);
+        assert_eq!(third.offset_bytes, 3 * mib);
     }
 
     #[test]
