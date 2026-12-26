@@ -9,7 +9,7 @@ pub mod image;
 pub mod linux;
 
 use crate::error::{Error, Result};
-use crate::model::{DiskInfo, FileSystem, Partition, Scheme};
+use crate::model::{DiskInfo, FileSystem, Partition, PartitionKind, Scheme};
 
 /// Fuente de discos que puede inspeccionar y modificar el shell.
 pub trait Backend {
@@ -23,8 +23,14 @@ pub trait Backend {
     /// Convierte un disco vacío a GPT o MBR.
     fn convert_disk(&self, disk: &DiskInfo, scheme: Scheme) -> Result<()>;
 
-    /// Crea una partición primaria y devuelve su descripción.
-    fn create_primary(&self, disk: &DiskInfo, size_bytes: Option<u64>) -> Result<Partition>;
+    /// Crea una partición primaria, extendida o lógica y devuelve su
+    /// descripción.
+    fn create_partition(
+        &self,
+        disk: &DiskInfo,
+        kind: PartitionKind,
+        size_bytes: Option<u64>,
+    ) -> Result<Partition>;
 
     /// Borra una partición del disco indicado.
     fn delete_partition(
