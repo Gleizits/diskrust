@@ -98,6 +98,22 @@ pub struct Partition {
     pub container: bool,
 }
 
+/// Sistema de archivos que DiskRust puede crear sobre una partición.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSystem {
+    /// FAT32 con tablas FAT y directorio raíz propios.
+    Fat32,
+}
+
+impl FileSystem {
+    /// Etiqueta corta que se muestra en la interfaz.
+    pub fn label(self) -> &'static str {
+        match self {
+            FileSystem::Fat32 => "FAT32",
+        }
+    }
+}
+
 /// Información completa de un disco tal como la entrega un backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskInfo {
