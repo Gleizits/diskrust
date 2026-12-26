@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backend::{Backend, ensure_writable};
 use crate::error::{Error, Result};
-use crate::model::{BusKind, DiskInfo, Partition, Scheme, TableState};
+use crate::model::{BusKind, DiskInfo, FileSystem, Partition, Scheme, TableState};
 use crate::ops;
 use crate::partition::read_partition_table;
 
@@ -169,6 +169,52 @@ impl Backend for LinuxBackend {
                 disk.size_bytes,
                 disk.sector_size,
                 number,
+                override_protection,
+            )
+        })
+    }
+
+    fn format_partition(
+        &self,
+        disk: &DiskInfo,
+        number: u32,
+        filesystem: FileSystem,
+        label: Option<&str>,
+        quick: bool,
+    ) -> Result<()> {
+        self.with_writable(disk, |file| {
+            ops::format_partition(
+                file,
+                disk.size_bytes,
+                disk.sector_size,
+                number,
+                filesystem,
+                label,
+                quick,
+            )
+        })
+    }
+
+    fn set_active(&self, disk: &DiskInfo, number: u32, active: bool) -> Result<()> {
+        self.with_writable(disk, |file| {
+            ops::set_active(file, disk.size_bytes, disk.sector_size, number, active)
+        })
+    }
+
+    fn set_partition_id(
+        &self,
+        disk: &DiskInfo,
+        number: u32,
+        id: &str,
+        override_protection: bool,
+    ) -> Result<()> {
+        self.with_writable(disk, |file| {
+            ops::set_partition_id(
+                file,
+                disk.size_bytes,
+                disk.sector_size,
+                number,
+                id,
                 override_protection,
             )
         })
