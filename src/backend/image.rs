@@ -1,15 +1,16 @@
 //! Backend sobre archivos de imagen de disco.
 //!
 //! Es el modo seguro para WSL2 y para las pruebas: nunca toca dispositivos
-//! reales, solo lee los archivos indicados con `--image`. Cada imagen se
-//! presenta como un disco independiente numerado desde 0.
+//! reales, solo inspecciona o modifica los archivos indicados con `--image`.
+//! Cada imagen se presenta como un disco independiente numerado desde 0.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, ensure_writable};
 use crate::error::{Error, Result};
-use crate::model::{BusKind, DiskInfo, TableState};
+use crate::model::{BusKind, DiskInfo, Partition, Scheme, TableState};
+use crate::ops;
 use crate::partition::read_partition_table;
 
 /// Tamaño de sector lógico asumido para las imágenes (las imágenes MBR/GPT
@@ -81,6 +82,37 @@ impl ImageBackend {
             table,
         })
     }
+
+    fn image_path(&self, disk: &DiskInfo) -> Result<&Path> {
+        self.images
+            .get(disk.id as usize)
+            .map(PathBuf::as_path)
+            .ok_or(Error::DiskNotFound(disk.id))
+    }
+
+    /// Abre la imagen en lectura/escritura, ejecuta la operación y fuerza la
+    /// sincronización con el disco antes de devolver el resultado.
+    fn with_writable<T>(
+        &self,
+        disk: &DiskInfo,
+        operation: impl FnOnce(&mut File) -> Result<T>,
+    ) -> Result<T> {
+        ensure_writable(disk)?;
+        let path = self.image_path(disk)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|error| {
+                Error::Message(format!(
+                    "cannot open image '{}' for writing: {error}",
+                    path.display()
+                ))
+            })?;
+        let result = operation(&mut file)?;
+        file.sync_all()?;
+        Ok(result)
+    }
 }
 
 impl Backend for ImageBackend {
@@ -90,6 +122,39 @@ impl Backend for ImageBackend {
             .enumerate()
             .map(|(index, path)| self.inspect(index as u32, path))
             .collect()
+    }
+
+    fn clean_disk(&self, disk: &DiskInfo, all: bool) -> Result<()> {
+        self.with_writable(disk, |file| ops::clean(file, disk.size_bytes, all))
+    }
+
+    fn convert_disk(&self, disk: &DiskInfo, scheme: Scheme) -> Result<()> {
+        self.with_writable(disk, |file| {
+            ops::convert(file, disk.size_bytes, disk.sector_size, scheme)
+        })
+    }
+
+    fn create_primary(&self, disk: &DiskInfo, size_bytes: Option<u64>) -> Result<Partition> {
+        self.with_writable(disk, |file| {
+            ops::create_primary(file, disk.size_bytes, disk.sector_size, size_bytes)
+        })
+    }
+
+    fn delete_partition(
+        &self,
+        disk: &DiskInfo,
+        number: u32,
+        override_protection: bool,
+    ) -> Result<()> {
+        self.with_writable(disk, |file| {
+            ops::delete_partition(
+                file,
+                disk.size_bytes,
+                disk.sector_size,
+                number,
+                override_protection,
+            )
+        })
     }
 }
 
@@ -167,5 +232,39 @@ mod tests {
         assert!(ImageBackend::new([missing]).is_err());
         assert!(ImageBackend::new([std::env::temp_dir()]).is_err());
         assert!(ImageBackend::new(Vec::<PathBuf>::new()).is_err());
+    }
+
+    #[test]
+    fn escribe_y_persiste_cambios_en_una_imagen() {
+        let temp = TempImage::new(&vec![0u8; 16 * 1024 * 1024]);
+        let backend = ImageBackend::new([temp.path.clone()]).unwrap();
+        let disk = backend.list_disks().unwrap().remove(0);
+        assert_eq!(disk.table, TableState::Absent);
+
+        backend.convert_disk(&disk, Scheme::Gpt).unwrap();
+        let disk = backend.list_disks().unwrap().remove(0);
+        assert!(matches!(
+            &disk.table,
+            TableState::Present(table) if table.scheme == Scheme::Gpt
+        ));
+
+        let created = backend.create_primary(&disk, Some(1024 * 1024)).unwrap();
+        assert_eq!(created.number, 1);
+        let disk = backend.list_disks().unwrap().remove(0);
+        match &disk.table {
+            TableState::Present(table) => assert_eq!(table.partitions.len(), 1),
+            other => panic!("se esperaba tabla presente, llegó {other:?}"),
+        }
+
+        backend.delete_partition(&disk, 1, false).unwrap();
+        let disk = backend.list_disks().unwrap().remove(0);
+        match &disk.table {
+            TableState::Present(table) => assert!(table.partitions.is_empty()),
+            other => panic!("se esperaba tabla presente, llegó {other:?}"),
+        }
+
+        backend.clean_disk(&disk, false).unwrap();
+        let disk = backend.list_disks().unwrap().remove(0);
+        assert_eq!(disk.table, TableState::Absent);
     }
 }
