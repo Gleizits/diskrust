@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backend::{Backend, ensure_writable};
 use crate::error::{Error, Result};
-use crate::model::{BusKind, DiskInfo, FileSystem, Partition, Scheme, TableState};
+use crate::model::{BusKind, DiskInfo, FileSystem, Partition, PartitionKind, Scheme, TableState};
 use crate::ops;
 use crate::partition::read_partition_table;
 
@@ -134,9 +134,14 @@ impl Backend for ImageBackend {
         })
     }
 
-    fn create_primary(&self, disk: &DiskInfo, size_bytes: Option<u64>) -> Result<Partition> {
+    fn create_partition(
+        &self,
+        disk: &DiskInfo,
+        kind: PartitionKind,
+        size_bytes: Option<u64>,
+    ) -> Result<Partition> {
         self.with_writable(disk, |file| {
-            ops::create_primary(file, disk.size_bytes, disk.sector_size, size_bytes)
+            ops::create_partition(file, disk.size_bytes, disk.sector_size, kind, size_bytes)
         })
     }
 
@@ -294,7 +299,9 @@ mod tests {
             TableState::Present(table) if table.scheme == Scheme::Gpt
         ));
 
-        let created = backend.create_primary(&disk, Some(1024 * 1024)).unwrap();
+        let created = backend
+            .create_partition(&disk, PartitionKind::Primary, Some(1024 * 1024))
+            .unwrap();
         assert_eq!(created.number, 1);
         let disk = backend.list_disks().unwrap().remove(0);
         match &disk.table {
@@ -323,7 +330,7 @@ mod tests {
         backend.convert_disk(&disk, Scheme::Mbr).unwrap();
         let disk = backend.list_disks().unwrap().remove(0);
         let partition = backend
-            .create_primary(&disk, Some(36 * 1024 * 1024))
+            .create_partition(&disk, PartitionKind::Primary, Some(36 * 1024 * 1024))
             .unwrap();
         let disk = backend.list_disks().unwrap().remove(0);
 
