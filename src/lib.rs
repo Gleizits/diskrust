@@ -4,9 +4,11 @@
 //! a las demás:
 //!
 //! - [`model`]: tipos de dominio (discos, particiones, tablas) sin E/S.
-//! - [`partition`]: lectura y validación de tablas GPT y MBR.
+//! - [`partition`]: lectura, validación y escritura de tablas GPT y MBR.
+//! - [`ops`]: operaciones de disco (limpiar, convertir, crear y borrar).
 //! - [`backend`]: origen de los discos (imágenes de archivo o `/sys/block`).
 //! - [`command`]: gramática del REPL, independiente de la ejecución.
+//! - [`size`]: interpretación de tamaños escritos por el usuario.
 //! - [`shell`]: estado de la sesión y ejecución de comandos.
 //! - [`format`]: utilidades de presentación (tamaños y tablas de texto).
 
@@ -16,5 +18,7 @@ pub mod command;
 pub mod error;
 pub mod format;
 pub mod model;
+pub mod ops;
 pub mod partition;
 pub mod shell;
+pub mod size;
