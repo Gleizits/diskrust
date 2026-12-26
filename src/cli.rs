@@ -20,7 +20,7 @@ pub struct Cli {
         short = 'i',
         long = "image",
         value_name = "FILE",
-        help = "Disk image file to inspect (repeatable)"
+        help = "Disk image file to inspect or modify (repeatable)"
     )]
     pub images: Vec<PathBuf>,
 
