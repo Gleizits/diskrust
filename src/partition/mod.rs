@@ -86,6 +86,24 @@ pub(crate) fn write_at<R: Write + Seek>(
     writer.write_all(data)
 }
 
+/// Pone a cero `length` bytes a partir de `offset`, en bloques acotados para
+/// no reservar memoria proporcional al tamaño del disco.
+pub(crate) fn zero_range<R: Write + Seek>(writer: &mut R, offset: u64, length: u64) -> Result<()> {
+    const CHUNK: usize = 64 * 1024;
+    if length == 0 {
+        return Ok(());
+    }
+    writer.seek(SeekFrom::Start(offset))?;
+    let zeros = vec![0u8; CHUNK];
+    let mut remaining = length;
+    while remaining > 0 {
+        let chunk = remaining.min(CHUNK as u64) as usize;
+        writer.write_all(&zeros[..chunk])?;
+        remaining -= chunk as u64;
+    }
+    Ok(())
+}
+
 /// Comprueba que el tamaño de sector lógico sea potencia de dos y al menos
 /// 512 bytes, que es lo mínimo que exige un MBR.
 pub(crate) fn validate_sector_size(sector_size: u32) -> Result<()> {
